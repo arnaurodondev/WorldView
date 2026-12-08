@@ -1,0 +1,184 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.so
+*.egg-info/
+*.egg
+dist/
+build/
+.eggs/
+*.whl
+
+# Virtual environments
+.venv/
+.venv-ci-local/
+.venv-demo/
+.venv312
+venv/
+env/
+.env
+.env.*
+!*.env.example
+
+# Service config env files (actual settings — copied from *.env.example; NOT committed)
+# Template files (*.env.example) ARE committed and tracked.
+services/*/configs/*.env
+apps/*/configs/*.env
+# Backup/local env variants (docker.env.bak, docker.env.local, ...). The trailing
+# .bak/.local extension slips past the *.env patterns above — that is exactly how a
+# secret-laden docker.env.bak got committed once — so ban every *.env.<suffix> here.
+services/*/configs/*.env.*
+apps/*/configs/*.env.*
+infra/**/*.env.*
+# Editor/CLI backup copies anywhere (they usually clone a secret-laden source file).
+*.bak
+*.orig
+# Re-include the tracked templates (MUST come after the bans above).
+!*.env.example
+!*.env.template
+
+# IDE
+.idea/
+.vscode/
+*.swp
+*.swo
+*~
+
+# Testing
+.pytest_cache/
+.coverage
+htmlcov/
+.mypy_cache/
+.ruff_cache/
+docs/testing/test-runs/*
+.tmp
+
+# OS
+.DS_Store
+Thumbs.db
+
+# Docker
+*.log
+
+# MinIO data (local dev)
+minio_data/
+
+# Kafka data (local dev)
+kafka_data/
+
+# Postgres data (local dev)
+pgdata/
+
+# Secrets — never commit
+*.pem
+*.key
+secrets/
+terraform.tfvars
+*.tfbackend
+*.tfstate*
+
+# Eval run results (timestamped/regenerable outputs — not source-of-truth artifacts).
+# Already-tracked result sets stay tracked (gitignore only affects NEW files); commit a
+# curated/thesis-evidence result set explicitly with `git add -f <path>` if needed.
+results/eval_*.json
+results/eval_*.csv
+results/boost_sweep_*.json
+results/routing_dataset/
+# Per-experiment eval output dirs (extraction runs, A/Bs, model switches, llm audits, sweeps).
+results/extraction_*/
+results/*_ab/
+results/*_ab_*/
+results/*_dryrun/
+results/model_switch_*/
+results/gate_residual_*/
+results/llm_audit_*/
+results/recall_probe_*/
+
+# Chat-quality benchmark generated artifacts. The framework code + curated gold set
+# (gold_labels.yaml) ARE tracked; per-run outputs, the trend DB, and regenerated
+# calibration reports are not.
+tests/validation/chat_quality_benchmark/trend/
+tests/validation/chat_quality_benchmark/gold/_calibration_report.*
+tests/validation/chat_quality_benchmark/gold/REVIEW_SHEET.md
+
+# QA / E2E capture artifacts committed under audit dirs (screenshots + captured payloads).
+# Audit *.md reports stay tracked; the regenerable capture data does not.
+docs/audits/**/qa-data*.json
+docs/audits/**/qa-*.json
+docs/audits/**/*.png
+docs/audits/**/screenshots/
+docs/audits/*-qa/
+docs/audits/*-gaps/
+
+# Claude Code local state
+.claude/projects/
+.claude/worktrees/
+.claude/scheduled_tasks.lock
+
+# PLAN-0107 D-2: per-checkout parallel-session lockfile (never commit).
+.worktree-lock
+.claire/
+.mcp.json
+
+# Node
+node_modules
+node_modules/
+
+# Design tool artifacts (too large for git)
+*.pen
+
+# Test output
+test-results/
+out.txt
+tests/validation/chat_eval/runs/
+tests/validation/chat_quality_benchmark/runs/
+
+# Non-project directories
+SF_trip/
+resumes-*/
+/thesis/
+/tgf_memory/
+
+# Personal files (resume, cover letters) at repo root — not project artifacts
+arnau_*.typ
+arnau_*.pdf
+*.pdf
+
+# Claude Code local settings (machine-specific; each dev has their own)
+.claude/settings.local.json
+
+# Personal workflow skills (not project-agnostic; not for public repo)
+.claude/skills/resume-advisor/
+.claude/skills/mvp-advisor/
+.claude/skills/thesis-write/
+.claude/thesis/
+.claude/backend-audit/
+.claude/frontend-audit/
+
+# Eval run artifacts (large, machine-generated) — keep on disk, do not track
+results/chat_model_eval/
+results/desc_grounding_eval/
+results/kg_desc_eval/
+scripts/eval_runs/
+
+# Demo recording/screenshot artifacts + its throwaway venv (large, machine-generated)
+demo/
+
+# Personal contact list (not a project artifact)
+contacts.md
+
+# Terraform / OpenTofu local plugin cache + state (machine-generated; state may hold secrets).
+# NOTE: .terraform.lock.hcl is intentionally NOT ignored — the dependency lock should be committed.
+**/.terraform/
+*.tfstate
+*.tfstate.*
+
+# Presentation build tooling + generated output (not product code)
+presentation/script_to_html.py
+presentation/script.html
+
+# Local-only working files (thesis defence deck, ad-hoc review exports)
+presentation/
+/*.csv
+/*.txt

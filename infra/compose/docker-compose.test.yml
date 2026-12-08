@@ -1,0 +1,1773 @@
+---
+# Worldview — Isolated test stack for e2e tests.
+#
+# Design decisions:
+#   - tmpfs on postgres/minio: no leftover state between runs
+#   - migrate containers use service_completed_successfully: service never
+#     starts before schema is current
+#   - Long-running background services are included for full async E2E flows
+#   - API ports match dev.local.env; Postgres host port uses 55433 to avoid
+#     collisions with local database instances during E2E runs.
+#
+# Profiles:
+#   portfolio-test          — Postgres + Kafka + Schema Registry + portfolio migrate + portfolio API + portfolio dispatcher
+#   market-ingestion-test   — Postgres + MinIO + Kafka + Schema Registry + market-ingestion migrate + market-ingestion API + scheduler + worker + dispatcher
+#   market-data-test        — TimescaleDB + Valkey + MinIO + Kafka + Schema Registry + market-data migrate + market-data API + market-data dispatcher
+#   content-ingestion-test  — Postgres + MinIO + Valkey + Kafka + Schema Registry + content-ingestion migrate + API + dispatcher
+#   content-store-test      — Postgres(pgvector) + MinIO + Valkey + Kafka + Schema Registry + content-store migrate + API
+#   intelligence-test       — Postgres(pgvector) + MinIO + Valkey + Kafka + intelligence-migrations + nlp-pipeline migrate + nlp-pipeline API + knowledge-graph API + Schema Registry
+#   alert-test              — Postgres(pgvector) + Valkey + Kafka + Schema Registry + alert migrate + alert API
+#   rag-chat-test           — Postgres + Valkey + rag-chat migrate + rag-chat API
+#   api-gateway-test        — Valkey + api-gateway API (stateless BFF)
+#   frontend-test           — api-gateway + worldview-web Next.js frontend
+#   dev-tools               — infra + developer UIs (Kafka UI, pgAdmin)
+#   all                     — starts every service in this compose file
+#
+# Usage (called from make test-e2e):
+#   docker compose -f infra/compose/docker-compose.test.yml \
+#       --profile portfolio-test up --build --wait
+#   docker compose -f infra/compose/docker-compose.test.yml \
+#       --profile market-data-test up --build --wait
+#   docker compose -f infra/compose/docker-compose.test.yml \
+#       --profile dev-tools up --build --wait
+#   docker compose -f infra/compose/docker-compose.test.yml \
+#       --profile all up --build --wait
+#   docker compose -f infra/compose/docker-compose.test.yml \
+#       --profile portfolio-test down -v
+
+name: worldview-test
+
+services:
+  # ── Shared Postgres (with pgvector pre-installed) ────────────────────────────
+  # pgvector/pgvector:pg16 is postgres:16 + pgvector extension, needed by nlp_db
+  # and intelligence_db for VECTOR(1024) / HNSW indexes (S6 nlp-pipeline, S7 knowledge-graph).
+  # tmpfs ensures a clean slate on every run.
+  postgres:
+    image: pgvector/pgvector:pg16
+    profiles: [portfolio-test, market-ingestion-test, content-ingestion-test, content-store-test, intelligence-test, alert-test, dev-tools, all]
+    ports:
+      - "55433:5432"
+    # The 2026-06-08 Postgres OLTP/OLAP workload split renamed the intelligence
+    # DB host to `postgres-intelligence` in docker-compose.yml AND in the
+    # nlp-pipeline / knowledge-graph docker.env.example files. CI bootstraps each
+    # service's gitignored docker.env from those .example files, so the migrate
+    # containers resolve the host `postgres-intelligence`. This single-instance
+    # test stack does not split the DBs, so we alias `postgres-intelligence` onto
+    # this one postgres service to keep the .example hostnames resolvable
+    # (otherwise nlp-pipeline-migrate fails with socket.gaierror / asyncpg
+    # TargetServerAttributeNotMatched, exiting the whole `up --wait`).
+    networks:
+      default:
+        aliases:
+          - postgres-intelligence
+    environment:
+      POSTGRES_USER: postgres
+      POSTGRES_PASSWORD: postgres
+      POSTGRES_DB: postgres
+    volumes:
+      - ../postgres/init/init-test-databases.sh:/docker-entrypoint-initdb.d/01-init-test-databases.sh:ro
+    tmpfs:
+      - /var/lib/postgresql/data
+    healthcheck:
+      # IMPORTANT: probe over TCP (-h 127.0.0.1), not the default Unix socket.
+      # The postgres entrypoint first starts a *temporary* server on the Unix
+      # socket to run /docker-entrypoint-initdb.d scripts, then SHUTS IT DOWN and
+      # restarts the real server listening on TCP. A plain `pg_isready -U postgres`
+      # (Unix socket) goes green during that init window — before TCP is up — so
+      # `depends_on: service_healthy` can be satisfied while clients connecting to
+      # `postgres:5432` still get "Connection refused". This intermittently killed
+      # intelligence-migrations during fresh test-stack bring-up. Probing TCP
+      # ensures the healthcheck only passes once the real server accepts TCP.
+      test: ["CMD-SHELL", "pg_isready -U postgres -h 127.0.0.1 -p 5432"]
+      interval: 3s
+      timeout: 3s
+      retries: 20
+      start_period: 10s
+
+  # ── TimescaleDB for market-data (separate from plain postgres) ────────────────
+  timescaledb:
+    # WHY pinned: matches docker-compose.yml production version; latest-pg16 is a floating
+    # tag that can change TimescaleDB SQL API or extension versions between test runs.
+    image: timescale/timescaledb:2.17.2-pg16
+    profiles: [market-data-test, dev-tools, all]
+    ports:
+      - "5433:5432"
+    environment:
+      POSTGRES_USER: postgres
+      POSTGRES_PASSWORD: postgres
+      POSTGRES_DB: market_data_db
+    tmpfs:
+      - /var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U postgres"]
+      interval: 5s
+      timeout: 3s
+      retries: 12
+      start_period: 15s
+
+  # ── Valkey for market-data quote cache, MinHash LSH bands, watchlist cache ─────
+  valkey:
+    image: valkey/valkey:7
+    profiles: [market-data-test, content-ingestion-test, content-store-test, intelligence-test, alert-test, dev-tools, all]
+    ports:
+      - "6379:6379"
+    tmpfs:
+      - /data
+    healthcheck:
+      test: ["CMD", "valkey-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+      start_period: 5s
+
+  # ── MinIO (object storage: bronze/silver tiers for S4–S6) ─────────────────────
+  minio:
+    image: minio/minio:RELEASE.2025-04-08T15-41-24Z
+    command: server /data --console-address ":9001"
+    profiles: [market-ingestion-test, market-data-test, content-ingestion-test, content-store-test, intelligence-test, dev-tools, all]
+    ports:
+      - "7480:9000"
+      - "7481:9001"
+    environment:
+      MINIO_ROOT_USER: minioadmin
+      MINIO_ROOT_PASSWORD: minioadmin
+    deploy:
+      resources:
+        limits:
+          memory: 512M
+    tmpfs:
+      - /data:size=400m
+    healthcheck:
+      test: ["CMD", "mc", "ready", "local"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+      start_period: 10s
+
+  minio-init-test:
+    # WHY pinned: mc client version should match the MinIO server version to avoid
+    # API compatibility drift. latest can change silently and break bucket init.
+    image: minio/mc:RELEASE.2025-04-08T15-39-49Z
+    profiles: [market-ingestion-test, market-data-test, content-ingestion-test, content-store-test, intelligence-test, dev-tools, all]
+    depends_on:
+      minio:
+        condition: service_healthy
+    entrypoint: /bin/sh
+    command: /init-test-buckets.sh
+    volumes:
+      - ../minio/init/init-test-buckets.sh:/init-test-buckets.sh:ro
+    environment:
+      MINIO_ENDPOINT: http://minio:9000
+      MINIO_ACCESS_KEY: minioadmin
+      MINIO_SECRET_KEY: minioadmin
+
+  # ── Kafka ─────────────────────────────────────────────────────────────────────
+  kafka:
+    image: confluentinc/cp-kafka:7.6.0
+    profiles: [portfolio-test, market-ingestion-test, market-data-test, content-ingestion-test, content-store-test, intelligence-test, alert-test, dev-tools, all]
+    ports:
+      - "9092:9092"
+    environment:
+      KAFKA_NODE_ID: 1
+      KAFKA_PROCESS_ROLES: broker,controller
+      KAFKA_LISTENERS: PLAINTEXT://0.0.0.0:9092,PLAINTEXT_INTERNAL://0.0.0.0:29092,CONTROLLER://0.0.0.0:29093
+      KAFKA_ADVERTISED_LISTENERS: PLAINTEXT://localhost:9092,PLAINTEXT_INTERNAL://kafka:29092
+      KAFKA_LISTENER_SECURITY_PROTOCOL_MAP: PLAINTEXT:PLAINTEXT,PLAINTEXT_INTERNAL:PLAINTEXT,CONTROLLER:PLAINTEXT
+      KAFKA_CONTROLLER_LISTENER_NAMES: CONTROLLER
+      KAFKA_CONTROLLER_QUORUM_VOTERS: 1@kafka:29093
+      KAFKA_INTER_BROKER_LISTENER_NAME: PLAINTEXT_INTERNAL
+      KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR: 1
+      KAFKA_AUTO_CREATE_TOPICS_ENABLE: "true"
+      CLUSTER_ID: MkU3OEVBNTcwNTJENDM2Qk
+      # Limit JVM heap to avoid OOM in resource-constrained Docker Desktop environments
+      KAFKA_HEAP_OPTS: "-Xmx512m -Xms256m"
+    healthcheck:
+      test: ["CMD", "kafka-broker-api-versions", "--bootstrap-server", "localhost:9092"]
+      interval: 15s
+      timeout: 10s
+      retries: 5
+      start_period: 30s
+
+  # ── Schema Registry (starts only after Kafka is healthy) ────────────────────
+  schema-registry:
+    image: confluentinc/cp-schema-registry:7.6.0
+    profiles: [portfolio-test, market-ingestion-test, market-data-test, content-ingestion-test, content-store-test, intelligence-test, alert-test, dev-tools, all]
+    ports:
+      - "8081:8081"
+    environment:
+      SCHEMA_REGISTRY_HOST_NAME: schema-registry
+      SCHEMA_REGISTRY_KAFKASTORE_BOOTSTRAP_SERVERS: kafka:29092
+      SCHEMA_REGISTRY_LISTENERS: http://0.0.0.0:8081
+    depends_on:
+      kafka:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD-SHELL", "curl -fsS http://localhost:8081/subjects >/dev/null"]
+      interval: 10s
+      timeout: 5s
+      retries: 8
+      start_period: 15s
+
+  # ── Kafka topic initialization (one-shot) ─────────────────────────────────
+  kafka-init:
+    image: confluentinc/cp-kafka:7.6.0
+    profiles: [portfolio-test, market-ingestion-test, market-data-test, content-ingestion-test, content-store-test, intelligence-test, alert-test, dev-tools, all]
+    depends_on:
+      kafka:
+        condition: service_healthy
+    entrypoint: /bin/bash
+    command: /create-topics.sh
+    volumes:
+      - ../kafka/init/create-topics.sh:/create-topics.sh:ro
+    restart: "no"
+
+  # ── Schema Registry: register all Avro schemas (one-shot) ─────────────────
+  schema-registry-init:
+    image: python:3.12-slim
+    profiles: [portfolio-test, market-ingestion-test, market-data-test, content-ingestion-test, content-store-test, intelligence-test, alert-test, dev-tools, all]
+    depends_on:
+      schema-registry:
+        condition: service_healthy
+    volumes:
+      - ../kafka/schemas:/schemas:ro
+      - ../kafka/init/register-schemas.py:/register-schemas.py:ro
+    environment:
+      SCHEMA_REGISTRY_URL: http://schema-registry:8081
+      SCHEMA_DIR: /schemas
+    entrypoint: ["python3", "/register-schemas.py"]
+    restart: "no"
+
+  # ── Portfolio: Alembic migration (one-shot) ───────────────────────────────────
+  portfolio-migrate:
+    build:
+      context: ../..
+      dockerfile: services/portfolio/Dockerfile
+    profiles: [portfolio-test, all]
+    depends_on:
+      postgres:
+        condition: service_healthy
+    env_file:
+      - ../../services/portfolio/configs/docker.env
+    command: ["alembic", "upgrade", "head"]
+    restart: "no"
+
+  # ── Portfolio API server ──────────────────────────────────────────────────────
+  portfolio:
+    build:
+      context: ../..
+      dockerfile: services/portfolio/Dockerfile
+    profiles: [portfolio-test, all]
+    depends_on:
+      portfolio-migrate:
+        condition: service_completed_successfully
+      schema-registry:
+        condition: service_healthy
+      kafka-init:
+        condition: service_completed_successfully
+    env_file:
+      - ../../services/portfolio/configs/docker.env
+    # Portfolio (S1) binds 8001 in-container (Dockerfile CMD --port 8001). Publish +
+    # probe 8001 so the healthcheck matches the listener (prod-readiness port fix).
+    ports:
+      - "8001:8001"
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:8001/readyz')"]
+      interval: 10s
+      timeout: 5s
+      start_period: 20s
+      retries: 5
+
+  # ── Portfolio instrument consumer (long-running) ────────────────────────────
+  portfolio-instrument-consumer:
+    build:
+      context: ../..
+      dockerfile: services/portfolio/Dockerfile
+    profiles: [portfolio-test, all]
+    depends_on:
+      portfolio-migrate:
+        condition: service_completed_successfully
+      schema-registry-init:
+        condition: service_completed_successfully
+      kafka-init:
+        condition: service_completed_successfully
+    env_file:
+      - ../../services/portfolio/configs/docker.env
+    command: ["python", "-m", "portfolio.infrastructure.messaging.consumers.instrument_consumer_main"]
+    healthcheck:
+      test: ["CMD", "python", "-c", "import sys; sys.exit(0)"]
+      interval: 15s
+      timeout: 3s
+      retries: 3
+      start_period: 5s
+
+  # ── Portfolio outbox dispatcher (long-running) ──────────────────────────────
+  portfolio-dispatcher:
+    build:
+      context: ../..
+      dockerfile: services/portfolio/Dockerfile
+    profiles: [portfolio-test, all]
+    depends_on:
+      portfolio-migrate:
+        condition: service_completed_successfully
+      schema-registry-init:
+        condition: service_completed_successfully
+      kafka-init:
+        condition: service_completed_successfully
+    env_file:
+      - ../../services/portfolio/configs/docker.env
+    command: ["python", "-m", "portfolio.infrastructure.messaging.outbox.dispatcher_main"]
+    healthcheck:
+      test: ["CMD", "python", "-c", "import sys; sys.exit(0)"]
+      interval: 15s
+      timeout: 3s
+      retries: 3
+      start_period: 5s
+
+  # ── Market-ingestion: Alembic migration (one-shot) ────────────────────────────
+  market-ingestion-migrate:
+    build:
+      context: ../..
+      dockerfile: services/market-ingestion/Dockerfile
+    profiles: [market-ingestion-test, all]
+    depends_on:
+      postgres:
+        condition: service_healthy
+    env_file:
+      - ../../services/market-ingestion/configs/docker.env
+    command: ["alembic", "-c", "alembic.ini", "upgrade", "head"]
+    restart: "no"
+
+  # ── Market-ingestion API server ───────────────────────────────────────────────
+  market-ingestion:
+    build:
+      context: ../..
+      dockerfile: services/market-ingestion/Dockerfile
+    profiles: [market-ingestion-test, all]
+    depends_on:
+      market-ingestion-migrate:
+        condition: service_completed_successfully
+      minio-init-test:
+        condition: service_completed_successfully
+      schema-registry:
+        condition: service_healthy
+      kafka-init:
+        condition: service_completed_successfully
+    env_file:
+      - ../../services/market-ingestion/configs/docker.env
+    ports:
+      - "8002:8002"
+    # Override Dockerfile healthcheck to use healthz (always 200) rather than
+    # readyz which requires both DB and storage to be reachable simultaneously.
+    # The --wait flag in make test-e2e blocks until this passes.
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:8002/healthz')"]
+      interval: 10s
+      timeout: 5s
+      start_period: 20s
+      retries: 5
+
+  # ── Market-ingestion scheduler (long-running) ───────────────────────────────
+  market-ingestion-scheduler:
+    build:
+      context: ../..
+      dockerfile: services/market-ingestion/Dockerfile
+    profiles: [market-ingestion-test, all]
+    depends_on:
+      market-ingestion-migrate:
+        condition: service_completed_successfully
+    env_file:
+      - ../../services/market-ingestion/configs/docker.env
+    environment:
+      MARKET_INGESTION_SCHEDULER_TICK_INTERVAL_SECONDS: "2.0"
+      MARKET_INGESTION_SCHEDULER_MAX_TASKS_PER_TICK: "0"
+    command: ["python", "-m", "market_ingestion.infrastructure.scheduler.scheduler_main"]
+    healthcheck:
+      test: ["CMD", "python", "-c", "import sys; sys.exit(0)"]
+      interval: 15s
+      timeout: 3s
+      retries: 3
+      start_period: 5s
+
+  # ── Market-ingestion worker (long-running) ──────────────────────────────────
+  market-ingestion-worker:
+    build:
+      context: ../..
+      dockerfile: services/market-ingestion/Dockerfile
+    profiles: [market-ingestion-test, all]
+    depends_on:
+      market-ingestion-migrate:
+        condition: service_completed_successfully
+      minio-init-test:
+        condition: service_completed_successfully
+    env_file:
+      - ../../services/market-ingestion/configs/docker.env
+    environment:
+      # Short HTTP timeout so the worker fails-fast on EODHD rate-limits in CI
+      MARKET_INGESTION_PROVIDER_HTTP_TIMEOUT_SECONDS: "5"
+      # Fast idle-poll so newly-triggered tasks are claimed within the test's
+      # 30 s deadline even when the queue has accumulated retrying tasks from
+      # prior tests in the same E2E session (R12 — E2E task-progression fix).
+      MARKET_INGESTION_WORKER_IDLE_SLEEP_SECONDS: "1.0"
+    command: ["python", "-m", "market_ingestion.infrastructure.workers.worker_main"]
+    healthcheck:
+      test: ["CMD", "python", "-c", "import sys; sys.exit(0)"]
+      interval: 15s
+      timeout: 3s
+      retries: 3
+      start_period: 5s
+
+  # ── Market-ingestion outbox dispatcher (long-running) ───────────────────────
+  market-ingestion-dispatcher:
+    build:
+      context: ../..
+      dockerfile: services/market-ingestion/Dockerfile
+    profiles: [market-ingestion-test, all]
+    depends_on:
+      market-ingestion-migrate:
+        condition: service_completed_successfully
+      schema-registry-init:
+        condition: service_completed_successfully
+      kafka-init:
+        condition: service_completed_successfully
+    env_file:
+      - ../../services/market-ingestion/configs/docker.env
+    command: ["python", "-m", "market_ingestion.infrastructure.messaging.outbox.dispatcher_main"]
+    healthcheck:
+      test: ["CMD", "python", "-c", "import sys; sys.exit(0)"]
+      interval: 15s
+      timeout: 3s
+      retries: 3
+      start_period: 5s
+
+  # ── Market-data: Alembic migration (one-shot) ─────────────────────────────────
+  market-data-migrate:
+    build:
+      context: ../..
+      dockerfile: services/market-data/Dockerfile
+    profiles: [market-data-test, all]
+    depends_on:
+      timescaledb:
+        condition: service_healthy
+    env_file:
+      - ../../services/market-data/configs/docker.env
+    command: ["alembic", "upgrade", "head"]
+    restart: "no"
+
+  # ── Market-data API server ────────────────────────────────────────────────────
+  market-data:
+    build:
+      context: ../..
+      dockerfile: services/market-data/Dockerfile
+    profiles: [market-data-test, all]
+    depends_on:
+      market-data-migrate:
+        condition: service_completed_successfully
+      minio-init-test:
+        condition: service_completed_successfully
+      valkey:
+        condition: service_healthy
+      schema-registry:
+        condition: service_healthy
+      kafka-init:
+        condition: service_completed_successfully
+    env_file:
+      - ../../services/market-data/configs/docker.env
+    ports:
+      - "8003:8003"
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:8003/healthz')"]
+      interval: 10s
+      timeout: 5s
+      start_period: 20s
+      retries: 5
+
+  # ── Market-data outbox dispatcher (long-running) ──────────────────────────────
+  market-data-dispatcher:
+    build:
+      context: ../..
+      dockerfile: services/market-data/Dockerfile
+    profiles: [market-data-test, all]
+    depends_on:
+      market-data-migrate:
+        condition: service_completed_successfully
+      schema-registry-init:
+        condition: service_completed_successfully
+      kafka-init:
+        condition: service_completed_successfully
+    env_file:
+      - ../../services/market-data/configs/docker.env
+    command: ["python", "-m", "market_data.infrastructure.messaging.outbox.dispatcher_main"]
+    healthcheck:
+      test: ["CMD", "python", "-c", "import sys; sys.exit(0)"]
+      interval: 15s
+      timeout: 3s
+      retries: 3
+      start_period: 5s
+
+  # ── Market-data consumers (long-running) ─────────────────────────────────
+  market-data-ohlcv-consumer:
+    build:
+      context: ../..
+      dockerfile: services/market-data/Dockerfile
+    profiles: [market-data-test, all]
+    depends_on:
+      market-data-migrate:
+        condition: service_completed_successfully
+      schema-registry-init:
+        condition: service_completed_successfully
+      kafka-init:
+        condition: service_completed_successfully
+    env_file:
+      - ../../services/market-data/configs/docker.env
+    command: ["python", "-m", "market_data.infrastructure.messaging.consumers.ohlcv_consumer_main"]
+    restart: on-failure
+    healthcheck:
+      test: ["CMD", "python", "-c", "import sys; sys.exit(0)"]
+      interval: 15s
+      timeout: 3s
+      retries: 3
+      start_period: 5s
+
+  market-data-quotes-consumer:
+    build:
+      context: ../..
+      dockerfile: services/market-data/Dockerfile
+    profiles: [market-data-test, all]
+    depends_on:
+      market-data-migrate:
+        condition: service_completed_successfully
+      schema-registry-init:
+        condition: service_completed_successfully
+      kafka-init:
+        condition: service_completed_successfully
+    env_file:
+      - ../../services/market-data/configs/docker.env
+    command: ["python", "-m", "market_data.infrastructure.messaging.consumers.quotes_consumer_main"]
+    restart: on-failure
+    healthcheck:
+      test: ["CMD", "python", "-c", "import sys; sys.exit(0)"]
+      interval: 15s
+      timeout: 3s
+      retries: 3
+      start_period: 5s
+
+  market-data-fundamentals-consumer:
+    build:
+      context: ../..
+      dockerfile: services/market-data/Dockerfile
+    profiles: [market-data-test, all]
+    depends_on:
+      market-data-migrate:
+        condition: service_completed_successfully
+      schema-registry-init:
+        condition: service_completed_successfully
+      kafka-init:
+        condition: service_completed_successfully
+    env_file:
+      - ../../services/market-data/configs/docker.env
+    command: ["python", "-m", "market_data.infrastructure.messaging.consumers.fundamentals_consumer_main"]
+    restart: on-failure
+    healthcheck:
+      test: ["CMD", "python", "-c", "import sys; sys.exit(0)"]
+      interval: 15s
+      timeout: 3s
+      retries: 3
+      start_period: 5s
+
+  # fix/earnings-consumer-ci: mirror the prod docker-compose.yml earnings-calendar
+  # consumer into the test compose so T-A-3-01 (test_compose_alignment) sees a
+  # container for earnings_calendar_consumer_main.py. Mirrors the fundamentals /
+  # insider-transactions consumer definitions exactly (same image, env, healthcheck).
+  market-data-earnings-calendar-consumer:
+    build:
+      context: ../..
+      dockerfile: services/market-data/Dockerfile
+    profiles: [market-data-test, all]
+    depends_on:
+      market-data-migrate:
+        condition: service_completed_successfully
+      schema-registry-init:
+        condition: service_completed_successfully
+      kafka-init:
+        condition: service_completed_successfully
+    env_file:
+      - ../../services/market-data/configs/docker.env
+    command: ["python", "-m", "market_data.infrastructure.messaging.consumers.earnings_calendar_consumer_main"]
+    restart: on-failure
+    healthcheck:
+      test: ["CMD", "python", "-c", "import sys; sys.exit(0)"]
+      interval: 15s
+      timeout: 3s
+      retries: 3
+      start_period: 5s
+
+  market-data-prediction-market-consumer:
+    build:
+      context: ../..
+      dockerfile: services/market-data/Dockerfile
+    profiles: [market-data-test, all]
+    depends_on:
+      market-data-migrate:
+        condition: service_completed_successfully
+      schema-registry-init:
+        condition: service_completed_successfully
+      kafka-init:
+        condition: service_completed_successfully
+    env_file:
+      - ../../services/market-data/configs/docker.env
+    command: ["python", "-m", "market_data.infrastructure.messaging.consumers.prediction_market_consumer_main"]
+    restart: on-failure
+    healthcheck:
+      test: ["CMD", "python", "-c", "import sys; sys.exit(0)"]
+      interval: 15s
+      timeout: 3s
+      retries: 3
+      start_period: 5s
+
+  # ── PLAN-0056 Wave A3: prediction deeper-stream consumers (history/event/trade/oi) ──
+  market-data-prediction-history-consumer:
+    build:
+      context: ../..
+      dockerfile: services/market-data/Dockerfile
+    profiles: [market-data-test, all]
+    depends_on:
+      market-data-migrate:
+        condition: service_completed_successfully
+      schema-registry-init:
+        condition: service_completed_successfully
+      kafka-init:
+        condition: service_completed_successfully
+    env_file:
+      - ../../services/market-data/configs/docker.env
+    command: ["python", "-m", "market_data.infrastructure.messaging.consumers.prediction_history_consumer_main"]
+    restart: on-failure
+    healthcheck:
+      test: ["CMD", "python", "-c", "import sys; sys.exit(0)"]
+      interval: 15s
+      timeout: 3s
+      retries: 3
+      start_period: 5s
+
+  market-data-prediction-event-consumer:
+    build:
+      context: ../..
+      dockerfile: services/market-data/Dockerfile
+    profiles: [market-data-test, all]
+    depends_on:
+      market-data-migrate:
+        condition: service_completed_successfully
+      schema-registry-init:
+        condition: service_completed_successfully
+      kafka-init:
+        condition: service_completed_successfully
+    env_file:
+      - ../../services/market-data/configs/docker.env
+    command: ["python", "-m", "market_data.infrastructure.messaging.consumers.prediction_event_consumer_main"]
+    restart: on-failure
+    healthcheck:
+      test: ["CMD", "python", "-c", "import sys; sys.exit(0)"]
+      interval: 15s
+      timeout: 3s
+      retries: 3
+      start_period: 5s
+
+  market-data-prediction-trade-consumer:
+    build:
+      context: ../..
+      dockerfile: services/market-data/Dockerfile
+    profiles: [market-data-test, all]
+    depends_on:
+      market-data-migrate:
+        condition: service_completed_successfully
+      schema-registry-init:
+        condition: service_completed_successfully
+      kafka-init:
+        condition: service_completed_successfully
+    env_file:
+      - ../../services/market-data/configs/docker.env
+    command: ["python", "-m", "market_data.infrastructure.messaging.consumers.prediction_trade_consumer_main"]
+    restart: on-failure
+    healthcheck:
+      test: ["CMD", "python", "-c", "import sys; sys.exit(0)"]
+      interval: 15s
+      timeout: 3s
+      retries: 3
+      start_period: 5s
+
+  market-data-prediction-oi-consumer:
+    build:
+      context: ../..
+      dockerfile: services/market-data/Dockerfile
+    profiles: [market-data-test, all]
+    depends_on:
+      market-data-migrate:
+        condition: service_completed_successfully
+      schema-registry-init:
+        condition: service_completed_successfully
+      kafka-init:
+        condition: service_completed_successfully
+    env_file:
+      - ../../services/market-data/configs/docker.env
+    command: ["python", "-m", "market_data.infrastructure.messaging.consumers.prediction_oi_consumer_main"]
+    restart: on-failure
+    healthcheck:
+      test: ["CMD", "python", "-c", "import sys; sys.exit(0)"]
+      interval: 15s
+      timeout: 3s
+      retries: 3
+      start_period: 5s
+
+  # ── Developer tools ────────────────────────────────────────────────────────
+  kafka-ui:
+    # WHY pinned: third-party image; floating :latest can introduce UI breaking changes
+    # or pull a version with known vulnerabilities without notice.
+    image: provectuslabs/kafka-ui:v0.7.2
+    profiles: [dev-tools, all]
+    ports:
+      - "8082:8080"
+    environment:
+      KAFKA_CLUSTERS_0_NAME: worldview-test
+      KAFKA_CLUSTERS_0_BOOTSTRAPSERVERS: kafka:29092
+      KAFKA_CLUSTERS_0_SCHEMAREGISTRY: http://schema-registry:8081
+    depends_on:
+      kafka:
+        condition: service_healthy
+      schema-registry:
+        condition: service_healthy
+
+  pgadmin:
+    image: dpage/pgadmin4:8
+    profiles: [dev-tools, all]
+    ports:
+      - "5050:80"
+    environment:
+      PGADMIN_DEFAULT_EMAIL: dev@worldview.local
+      PGADMIN_DEFAULT_PASSWORD: devpassword
+      PGADMIN_CONFIG_ENHANCED_COOKIE_PROTECTION: "False"
+      PGADMIN_CONFIG_CONSOLE_LOG_LEVEL: 10
+      PGADMIN_CONFIG_ALLOW_SPECIAL_EMAIL_DOMAINS: "['local']"
+      # Auto-register both DB servers on first start.
+      # Passwords are entered once in the UI and persisted in the named volume.
+      PGADMIN_SERVER_JSON_FILE: /pgadmin4/servers.json
+    volumes:
+      - ../pgadmin/servers.json:/pgadmin4/servers.json:ro
+      # Named volume so the pgAdmin SQLite DB (including saved passwords) persists
+      # across container restarts. Delete the volume to get a clean slate.
+      - pgadmin_data:/var/lib/pgadmin
+    depends_on:
+      postgres:
+        condition: service_healthy
+      timescaledb:
+        condition: service_healthy
+
+  # ── Content Ingestion (S4) ─────────────────────────────────────────────────
+  content-ingestion-migrate:
+    build:
+      context: ../..
+      dockerfile: services/content-ingestion/Dockerfile
+    profiles: [content-ingestion-test, all]
+    depends_on:
+      postgres:
+        condition: service_healthy
+    env_file:
+      - ../../services/content-ingestion/configs/docker.env
+    command: ["alembic", "upgrade", "head"]
+    restart: "no"
+
+  content-ingestion:
+    build:
+      context: ../..
+      dockerfile: services/content-ingestion/Dockerfile
+    profiles: [content-ingestion-test, all]
+    depends_on:
+      content-ingestion-migrate:
+        condition: service_completed_successfully
+      kafka-init:
+        condition: service_completed_successfully
+      schema-registry-init:
+        condition: service_completed_successfully
+      minio-init-test:
+        condition: service_completed_successfully
+      valkey:
+        condition: service_healthy
+    env_file:
+      - ../../services/content-ingestion/configs/docker.env
+    ports:
+      - "8004:8004"
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:8004/readyz')"]
+      interval: 15s
+      timeout: 5s
+      start_period: 30s
+      retries: 5
+
+  content-ingestion-dispatcher:
+    build:
+      context: ../..
+      dockerfile: services/content-ingestion/Dockerfile
+    profiles: [content-ingestion-test, all]
+    depends_on:
+      content-ingestion-migrate:
+        condition: service_completed_successfully
+      kafka-init:
+        condition: service_completed_successfully
+      schema-registry-init:
+        condition: service_completed_successfully
+    env_file:
+      - ../../services/content-ingestion/configs/docker.env
+    command: ["python", "-m", "content_ingestion.infrastructure.messaging.outbox.dispatcher_main"]
+    restart: on-failure
+    healthcheck:
+      test: ["CMD", "python", "-c", "import sys; sys.exit(0)"]
+      interval: 15s
+      timeout: 3s
+      retries: 3
+      start_period: 5s
+
+  content-ingestion-scheduler:
+    build:
+      context: ../..
+      dockerfile: services/content-ingestion/Dockerfile
+    profiles: [content-ingestion-test, all]
+    depends_on:
+      content-ingestion-migrate:
+        condition: service_completed_successfully
+    env_file:
+      - ../../services/content-ingestion/configs/docker.env
+    command: ["python", "-m", "content_ingestion.infrastructure.scheduler.scheduler_main"]
+    restart: on-failure
+    healthcheck:
+      test: ["CMD", "python", "-c", "import sys; sys.exit(0)"]
+      interval: 15s
+      timeout: 3s
+      retries: 3
+      start_period: 5s
+
+  content-ingestion-worker:
+    build:
+      context: ../..
+      dockerfile: services/content-ingestion/Dockerfile
+    profiles: [content-ingestion-test, all]
+    depends_on:
+      content-ingestion-migrate:
+        condition: service_completed_successfully
+      minio-init-test:
+        condition: service_completed_successfully
+    env_file:
+      - ../../services/content-ingestion/configs/docker.env
+    command: ["python", "-m", "content_ingestion.infrastructure.workers.worker_main"]
+    restart: on-failure
+    healthcheck:
+      test: ["CMD", "python", "-c", "import sys; sys.exit(0)"]
+      interval: 15s
+      timeout: 3s
+      retries: 3
+      start_period: 5s
+
+  # ── Content Store (S5) ─────────────────────────────────────────────────────
+  content-store-migrate:
+    build:
+      context: ../..
+      dockerfile: services/content-store/Dockerfile
+    profiles: [content-store-test, all]
+    depends_on:
+      postgres:
+        condition: service_healthy
+    env_file:
+      - ../../services/content-store/configs/docker.env
+    command: ["alembic", "upgrade", "head"]
+    restart: "no"
+
+  content-store:
+    build:
+      context: ../..
+      dockerfile: services/content-store/Dockerfile
+    profiles: [content-store-test, all]
+    depends_on:
+      content-store-migrate:
+        condition: service_completed_successfully
+      kafka-init:
+        condition: service_completed_successfully
+      schema-registry-init:
+        condition: service_completed_successfully
+      minio-init-test:
+        condition: service_completed_successfully
+      valkey:
+        condition: service_healthy
+    env_file:
+      - ../../services/content-store/configs/docker.env
+    ports:
+      - "8005:8005"
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:8005/readyz')"]
+      interval: 15s
+      timeout: 5s
+      start_period: 30s
+      retries: 5
+
+  content-store-dispatcher:
+    build:
+      context: ../..
+      dockerfile: services/content-store/Dockerfile
+    profiles: [content-store-test, all]
+    depends_on:
+      content-store-migrate:
+        condition: service_completed_successfully
+      kafka-init:
+        condition: service_completed_successfully
+      schema-registry-init:
+        condition: service_completed_successfully
+    env_file:
+      - ../../services/content-store/configs/docker.env
+    command: ["python", "-m", "content_store.infrastructure.messaging.outbox.dispatcher_main"]
+    restart: on-failure
+    healthcheck:
+      test: ["CMD", "python", "-c", "import sys; sys.exit(0)"]
+      interval: 15s
+      timeout: 3s
+      retries: 3
+      start_period: 5s
+
+  content-store-consumer:
+    build:
+      context: ../..
+      dockerfile: services/content-store/Dockerfile
+    profiles: [content-store-test, all]
+    depends_on:
+      content-store-migrate:
+        condition: service_completed_successfully
+      kafka-init:
+        condition: service_completed_successfully
+      schema-registry-init:
+        condition: service_completed_successfully
+      minio-init-test:
+        condition: service_completed_successfully
+      valkey:
+        condition: service_healthy
+    env_file:
+      - ../../services/content-store/configs/docker.env
+    command: ["python", "-m", "content_store.infrastructure.messaging.consumers.article_consumer_main"]
+    restart: on-failure
+    healthcheck:
+      test: ["CMD", "python", "-c", "import sys; sys.exit(0)"]
+      interval: 15s
+      timeout: 3s
+      retries: 3
+      start_period: 5s
+
+  # ── Intelligence Migrations (intelligence_db DDL) ─────────────────────────
+  # DDL owner for intelligence_db (pgvector, relations, entities, embeddings).
+  # S6 (nlp-pipeline) and S7 (knowledge-graph) set ALEMBIC_ENABLED=false and
+  # consume from this DB; they do NOT own DDL.
+  intelligence-migrations:
+    build:
+      context: ../../services/intelligence-migrations
+      dockerfile: Dockerfile
+    profiles: [intelligence-test, all]
+    environment:
+      INTELLIGENCE_DB_URL: postgresql://postgres:postgres@postgres:5432/intelligence_db
+    depends_on:
+      postgres:
+        condition: service_healthy
+    # entrypoint.sh: 1) alembic upgrade head 2) run seed SQL 3) populate embeddings (non-blocking)
+    restart: "no"
+
+  # ── Ollama — embedding / LLM inference ────────────────────────────────────
+  ollama:
+    image: ollama/ollama:0.6.7
+    profiles: [intelligence-test, all]
+    ports:
+      - "11434:11434"
+    volumes:
+      - ollama_data:/root/.ollama
+    healthcheck:
+      test: ["CMD-SHELL", "ollama list >/dev/null 2>&1 || exit 1"]
+      interval: 30s
+      timeout: 10s
+      retries: 5
+      start_period: 30s
+
+  # ── Ollama model init — pre-pulls qwen3:0.6b + bge-large for CI/test runs ──
+  # NOTE: This service pulls models, then writes a marker file and sleeps so
+  # that `docker compose up --wait` can observe a healthy state. Without a
+  # healthcheck, `--wait` treats a one-shot exit(0) as a failure (the failure
+  # message is literally "container ... exited (0)"), which then breaks the
+  # nlp-pipeline and knowledge-graph E2E jobs in CI even though everything
+  # downstream is fine. The healthcheck below only goes green after the
+  # required pulls have completed.
+  ollama-init:
+    image: ollama/ollama:0.6.7
+    profiles: [intelligence-test, all]
+    restart: "no"
+    depends_on:
+      ollama:
+        condition: service_healthy
+    entrypoint: >
+      /bin/sh -c "
+        ollama pull qwen3:0.6b &&
+        ollama pull bge-large &&
+        touch /tmp/ollama-init.done &&
+        sleep infinity
+      "
+    environment:
+      OLLAMA_HOST: "http://ollama:11434"
+    volumes:
+      - ollama_data:/root/.ollama
+    healthcheck:
+      test: ["CMD-SHELL", "test -f /tmp/ollama-init.done"]
+      interval: 5s
+      timeout: 3s
+      retries: 60
+      start_period: 5s
+
+  # ── GLiNER server — NER inference ──────────────────────────────────────────
+  gliner-server:
+    build:
+      context: ../gliner
+      dockerfile: Dockerfile
+    profiles: [intelligence-test, all]
+    ports:
+      - "8090:8080"
+    environment:
+      GLINER_MODEL_PATH: "urchade/gliner_large-v2.1"
+    healthcheck:
+      test: ["CMD-SHELL", "python -c \"import urllib.request; urllib.request.urlopen('http://localhost:8080/healthz')\""]
+      interval: 30s
+      timeout: 10s
+      retries: 5
+      start_period: 120s
+
+  # ── NLP Pipeline (S6) ──────────────────────────────────────────────────────
+  nlp-pipeline-migrate:
+    build:
+      context: ../..
+      dockerfile: services/nlp-pipeline/Dockerfile
+    profiles: [intelligence-test, all]
+    depends_on:
+      postgres:
+        condition: service_healthy
+    env_file:
+      - ../../services/nlp-pipeline/configs/docker.env
+    command: ["alembic", "upgrade", "head"]
+    restart: "no"
+
+  nlp-pipeline:
+    build:
+      context: ../..
+      dockerfile: services/nlp-pipeline/Dockerfile
+    profiles: [intelligence-test, all]
+    depends_on:
+      nlp-pipeline-migrate:
+        condition: service_completed_successfully
+      intelligence-migrations:
+        condition: service_completed_successfully
+      kafka-init:
+        condition: service_completed_successfully
+      schema-registry-init:
+        condition: service_completed_successfully
+      minio-init-test:
+        condition: service_completed_successfully
+      valkey:
+        condition: service_healthy
+    env_file:
+      - ../../services/nlp-pipeline/configs/docker.env
+    ports:
+      - "8006:8006"
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:8006/readyz')"]
+      interval: 15s
+      timeout: 5s
+      start_period: 45s
+      retries: 5
+
+  nlp-pipeline-dispatcher:
+    build:
+      context: ../..
+      dockerfile: services/nlp-pipeline/Dockerfile
+    profiles: [intelligence-test, all]
+    depends_on:
+      nlp-pipeline-migrate:
+        condition: service_completed_successfully
+      kafka-init:
+        condition: service_completed_successfully
+      schema-registry-init:
+        condition: service_completed_successfully
+    env_file:
+      - ../../services/nlp-pipeline/configs/docker.env
+    command: ["python", "-m", "nlp_pipeline.infrastructure.messaging.outbox.dispatcher_main"]
+    restart: on-failure
+    healthcheck:
+      test: ["CMD", "python", "-c", "import sys; sys.exit(0)"]
+      interval: 15s
+      timeout: 3s
+      retries: 3
+      start_period: 5s
+
+  nlp-pipeline-article-consumer:
+    build:
+      context: ../..
+      dockerfile: services/nlp-pipeline/Dockerfile
+    profiles: [intelligence-test, all]
+    depends_on:
+      nlp-pipeline-migrate:
+        condition: service_completed_successfully
+      intelligence-migrations:
+        condition: service_completed_successfully
+      kafka-init:
+        condition: service_completed_successfully
+      schema-registry-init:
+        condition: service_completed_successfully
+      minio-init-test:
+        condition: service_completed_successfully
+      valkey:
+        condition: service_healthy
+      gliner-server:
+        condition: service_healthy
+      ollama:
+        condition: service_healthy
+    env_file:
+      - ../../services/nlp-pipeline/configs/docker.env
+    command: ["python", "-m", "nlp_pipeline.infrastructure.messaging.consumers.article_consumer_main"]
+    restart: on-failure
+    healthcheck:
+      test: ["CMD", "python", "-c", "import sys; sys.exit(0)"]
+      interval: 15s
+      timeout: 3s
+      retries: 3
+      start_period: 10s
+
+  nlp-pipeline-watchlist-consumer:
+    build:
+      context: ../..
+      dockerfile: services/nlp-pipeline/Dockerfile
+    profiles: [intelligence-test, all]
+    depends_on:
+      kafka-init:
+        condition: service_completed_successfully
+      valkey:
+        condition: service_healthy
+    env_file:
+      - ../../services/nlp-pipeline/configs/docker.env
+    command: ["python", "-m", "nlp_pipeline.infrastructure.messaging.consumers.watchlist_consumer_main"]
+    restart: on-failure
+    healthcheck:
+      test: ["CMD", "python", "-c", "import sys; sys.exit(0)"]
+      interval: 15s
+      timeout: 3s
+      retries: 3
+      start_period: 5s
+
+  nlp-pipeline-entity-refresh-consumer:
+    # REQ-003 / TASK-W0-06 — see prod compose for the full rationale.
+    build:
+      context: ../..
+      dockerfile: services/nlp-pipeline/Dockerfile
+    profiles: [intelligence-test, all]
+    depends_on:
+      kafka-init:
+        condition: service_completed_successfully
+    env_file:
+      - ../../services/nlp-pipeline/configs/docker.env
+    command: ["python", "-m", "nlp_pipeline.infrastructure.messaging.consumers.entity_refresh_consumer_main"]
+    restart: on-failure
+    healthcheck:
+      test: ["CMD", "python", "-c", "import sys; sys.exit(0)"]
+      interval: 15s
+      timeout: 3s
+      retries: 3
+      start_period: 5s
+
+  nlp-pipeline-price-impact-worker:
+    build:
+      context: ../..
+      dockerfile: services/nlp-pipeline/Dockerfile
+    profiles: [intelligence-test, all]
+    depends_on:
+      nlp-pipeline-migrate:
+        condition: service_completed_successfully
+      kafka-init:
+        condition: service_completed_successfully
+    env_file:
+      - ../../services/nlp-pipeline/configs/docker.env
+    command: ["python", "-m", "nlp_pipeline.workers.price_impact_labelling_worker"]
+    restart: on-failure
+    healthcheck:
+      test: ["CMD", "python", "-c", "import sys; sys.exit(0)"]
+      interval: 15s
+      timeout: 3s
+      retries: 3
+      start_period: 5s
+
+  nlp-pipeline-unresolved-resolution-worker:
+    build:
+      context: ../..
+      dockerfile: services/nlp-pipeline/Dockerfile
+    profiles: [intelligence-test, all]
+    depends_on:
+      nlp-pipeline-migrate:
+        condition: service_completed_successfully
+      intelligence-migrations:
+        condition: service_completed_successfully
+      kafka-init:
+        condition: service_completed_successfully
+    env_file:
+      - ../../services/nlp-pipeline/configs/docker.env
+    command: ["python", "-m", "nlp_pipeline.workers.unresolved_resolution_worker_main"]
+    restart: on-failure
+    healthcheck:
+      test: ["CMD", "python", "-c", "import sys; sys.exit(0)"]
+      interval: 15s
+      timeout: 3s
+      retries: 3
+      start_period: 10s
+
+  # ── Knowledge Graph (S7) ───────────────────────────────────────────────────
+  # S7 has no Alembic migrations — intelligence_db DDL is owned by intelligence-migrations.
+  knowledge-graph:
+    build:
+      context: ../..
+      dockerfile: services/knowledge-graph/Dockerfile
+    profiles: [intelligence-test, all]
+    depends_on:
+      intelligence-migrations:
+        condition: service_completed_successfully
+      kafka-init:
+        condition: service_completed_successfully
+      schema-registry-init:
+        condition: service_completed_successfully
+      minio-init-test:
+        condition: service_completed_successfully
+      valkey:
+        condition: service_healthy
+    env_file:
+      - ../../services/knowledge-graph/configs/docker.env
+    ports:
+      - "8007:8007"
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:8007/readyz')"]
+      interval: 15s
+      timeout: 5s
+      start_period: 45s
+      retries: 5
+
+  knowledge-graph-dispatcher:
+    build:
+      context: ../..
+      dockerfile: services/knowledge-graph/Dockerfile
+    profiles: [intelligence-test, all]
+    depends_on:
+      intelligence-migrations:
+        condition: service_completed_successfully
+      kafka-init:
+        condition: service_completed_successfully
+      schema-registry-init:
+        condition: service_completed_successfully
+    env_file:
+      - ../../services/knowledge-graph/configs/docker.env
+    command: ["python", "-m", "knowledge_graph.infrastructure.messaging.outbox.dispatcher_main"]
+    restart: on-failure
+    healthcheck:
+      test: ["CMD", "python", "-c", "import sys; sys.exit(0)"]
+      interval: 15s
+      timeout: 3s
+      retries: 3
+      start_period: 5s
+
+  knowledge-graph-scheduler:
+    build:
+      context: ../..
+      dockerfile: services/knowledge-graph/Dockerfile
+    profiles: [intelligence-test, all]
+    depends_on:
+      intelligence-migrations:
+        condition: service_completed_successfully
+      knowledge-graph:
+        condition: service_healthy
+    env_file:
+      - ../../services/knowledge-graph/configs/docker.env
+    command: ["python", "-m", "knowledge_graph.infrastructure.scheduler.scheduler_main"]
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "python", "-c", "import sys; sys.exit(0)"]
+      interval: 15s
+      timeout: 3s
+      retries: 3
+      start_period: 10s
+
+  knowledge-graph-enriched-consumer:
+    build:
+      context: ../..
+      dockerfile: services/knowledge-graph/Dockerfile
+    profiles: [intelligence-test, all]
+    depends_on:
+      intelligence-migrations:
+        condition: service_completed_successfully
+      kafka-init:
+        condition: service_completed_successfully
+      schema-registry-init:
+        condition: service_completed_successfully
+      valkey:
+        condition: service_healthy
+    env_file:
+      - ../../services/knowledge-graph/configs/docker.env
+    command: ["python", "-m", "knowledge_graph.infrastructure.messaging.consumers.enriched_consumer_main"]
+    restart: on-failure
+    healthcheck:
+      test: ["CMD", "python", "-c", "import sys; sys.exit(0)"]
+      interval: 15s
+      timeout: 3s
+      retries: 3
+      start_period: 10s
+
+  # Hot-path provisional-entity enrichment consumer (PLAN-0061 Wave E + PLAN-0062 Wave C).
+  # Reacts to entity.provisional.queued.v1 events emitted by S6 UnresolvedResolutionWorker
+  # so newly-discovered provisional entities are enriched without waiting for the 5-min
+  # ProvisionalEnrichmentWorker polling sweep.
+  knowledge-graph-provisional-queued-consumer:
+    build:
+      context: ../..
+      dockerfile: services/knowledge-graph/Dockerfile
+    profiles: [intelligence-test, all]
+    depends_on:
+      intelligence-migrations:
+        condition: service_completed_successfully
+      kafka-init:
+        condition: service_completed_successfully
+      schema-registry-init:
+        condition: service_completed_successfully
+      valkey:
+        condition: service_healthy
+    env_file:
+      - ../../services/knowledge-graph/configs/docker.env
+    command:
+      [
+        "python",
+        "-m",
+        "knowledge_graph.infrastructure.messaging.consumers.provisional_queued_consumer_main",
+      ]
+    restart: on-failure
+    healthcheck:
+      test: ["CMD", "python", "-c", "import sys; sys.exit(0)"]
+      interval: 15s
+      timeout: 3s
+      retries: 3
+      start_period: 10s
+
+  knowledge-graph-entity-consumer:
+    build:
+      context: ../..
+      dockerfile: services/knowledge-graph/Dockerfile
+    profiles: [intelligence-test, all]
+    depends_on:
+      intelligence-migrations:
+        condition: service_completed_successfully
+      kafka-init:
+        condition: service_completed_successfully
+      schema-registry-init:
+        condition: service_completed_successfully
+      valkey:
+        condition: service_healthy
+    env_file:
+      - ../../services/knowledge-graph/configs/docker.env
+    command: ["python", "-m", "knowledge_graph.infrastructure.messaging.consumers.entity_consumer_main"]
+    restart: on-failure
+    healthcheck:
+      test: ["CMD", "python", "-c", "import sys; sys.exit(0)"]
+      interval: 15s
+      timeout: 3s
+      retries: 3
+      start_period: 10s
+
+  knowledge-graph-fundamentals-consumer:
+    build:
+      context: ../..
+      dockerfile: services/knowledge-graph/Dockerfile
+    profiles: [intelligence-test, all]
+    depends_on:
+      intelligence-migrations:
+        condition: service_completed_successfully
+      kafka-init:
+        condition: service_completed_successfully
+      schema-registry-init:
+        condition: service_completed_successfully
+      valkey:
+        condition: service_healthy
+    env_file:
+      - ../../services/knowledge-graph/configs/docker.env
+    command: ["python", "-m", "knowledge_graph.infrastructure.messaging.consumers.fundamentals_consumer_main"]
+    restart: on-failure
+    healthcheck:
+      test: ["CMD", "python", "-c", "import sys; sys.exit(0)"]
+      interval: 15s
+      timeout: 3s
+      retries: 3
+      start_period: 10s
+
+  knowledge-graph-instrument-consumer:
+    build:
+      context: ../..
+      dockerfile: services/knowledge-graph/Dockerfile
+    profiles: [intelligence-test, all]
+    depends_on:
+      intelligence-migrations:
+        condition: service_completed_successfully
+      kafka-init:
+        condition: service_completed_successfully
+      schema-registry-init:
+        condition: service_completed_successfully
+      valkey:
+        condition: service_healthy
+    env_file:
+      - ../../services/knowledge-graph/configs/docker.env
+    command: ["python", "-m", "knowledge_graph.infrastructure.messaging.consumers.instrument_consumer_main"]
+    restart: on-failure
+    healthcheck:
+      test: ["CMD", "python", "-c", "import sys; sys.exit(0)"]
+      interval: 15s
+      timeout: 3s
+      retries: 3
+      start_period: 10s
+
+  # PLAN-0057 Wave D-2: lightweight canonical seeder.  Mirrors the
+  # ``knowledge-graph-instrument-consumer`` block above but consumes the new
+  # ``market.instrument.discovered.v1`` topic and runs a slimmer pipeline (no
+  # LLM client, no description embedding — just symbol-only canonical + 2
+  # aliases + 3 embedding-state placeholders).  When fundamentals_consumer
+  # later emits ``market.instrument.created`` for the same instrument_id the
+  # existing instrument-consumer above does the rich enrichment.
+  knowledge-graph-instrument-discovered-consumer:
+    build:
+      context: ../..
+      dockerfile: services/knowledge-graph/Dockerfile
+    profiles: [intelligence-test, all]
+    depends_on:
+      intelligence-migrations:
+        condition: service_completed_successfully
+      kafka-init:
+        condition: service_completed_successfully
+      schema-registry-init:
+        condition: service_completed_successfully
+      valkey:
+        condition: service_healthy
+    env_file:
+      - ../../services/knowledge-graph/configs/docker.env
+    command: ["python", "-m", "knowledge_graph.infrastructure.messaging.consumers.instrument_discovered_consumer_main"]
+    restart: on-failure
+    healthcheck:
+      test: ["CMD", "python", "-c", "import sys; sys.exit(0)"]
+      interval: 15s
+      timeout: 3s
+      retries: 3
+      start_period: 10s
+
+  knowledge-graph-temporal-event-consumer:
+    build:
+      context: ../..
+      dockerfile: services/knowledge-graph/Dockerfile
+    profiles: [intelligence-test, all]
+    depends_on:
+      intelligence-migrations:
+        condition: service_completed_successfully
+      kafka-init:
+        condition: service_completed_successfully
+      schema-registry-init:
+        condition: service_completed_successfully
+      valkey:
+        condition: service_healthy
+    env_file:
+      - ../../services/knowledge-graph/configs/docker.env
+    command: ["python", "-m", "knowledge_graph.infrastructure.messaging.consumers.temporal_event_consumer_main"]
+    restart: on-failure
+    healthcheck:
+      test: ["CMD", "python", "-c", "import sys; sys.exit(0)"]
+      interval: 15s
+      timeout: 3s
+      retries: 3
+      start_period: 10s
+
+  knowledge-graph-earnings-calendar-consumer:
+    build:
+      context: ../..
+      dockerfile: services/knowledge-graph/Dockerfile
+    profiles: [intelligence-test, all]
+    depends_on:
+      intelligence-migrations:
+        condition: service_completed_successfully
+      kafka-init:
+        condition: service_completed_successfully
+      schema-registry-init:
+        condition: service_completed_successfully
+      valkey:
+        condition: service_healthy
+    env_file:
+      - ../../services/knowledge-graph/configs/docker.env
+    command: ["python", "-m", "knowledge_graph.infrastructure.messaging.consumers.earnings_calendar_dataset_consumer_main"]
+    restart: on-failure
+    healthcheck:
+      test: ["CMD", "python", "-c", "import sys; sys.exit(0)"]
+      interval: 15s
+      timeout: 3s
+      retries: 3
+      start_period: 10s
+
+  # ── PLAN-0056 Wave C2/D2: prediction enrichment + move consumers ──────────
+  # Mirror the prod docker-compose.yml entries (own consumer groups) so the
+  # compose↔entrypoint alignment test (T-A-3-01) sees a container for both
+  # prediction_enriched_consumer_main and prediction_move_consumer_main.
+  knowledge-graph-prediction-enriched-consumer:
+    build:
+      context: ../..
+      dockerfile: services/knowledge-graph/Dockerfile
+    profiles: [intelligence-test, all]
+    depends_on:
+      intelligence-migrations:
+        condition: service_completed_successfully
+      kafka-init:
+        condition: service_completed_successfully
+      schema-registry-init:
+        condition: service_completed_successfully
+      valkey:
+        condition: service_healthy
+    env_file:
+      - ../../services/knowledge-graph/configs/docker.env
+    command: ["python", "-m", "knowledge_graph.infrastructure.messaging.consumers.prediction_enriched_consumer_main"]
+    restart: on-failure
+    healthcheck:
+      test: ["CMD", "python", "-c", "import sys; sys.exit(0)"]
+      interval: 15s
+      timeout: 3s
+      retries: 3
+      start_period: 10s
+
+  knowledge-graph-prediction-move-consumer:
+    build:
+      context: ../..
+      dockerfile: services/knowledge-graph/Dockerfile
+    profiles: [intelligence-test, all]
+    depends_on:
+      intelligence-migrations:
+        condition: service_completed_successfully
+      kafka-init:
+        condition: service_completed_successfully
+      schema-registry-init:
+        condition: service_completed_successfully
+      valkey:
+        condition: service_healthy
+    env_file:
+      - ../../services/knowledge-graph/configs/docker.env
+    command: ["python", "-m", "knowledge_graph.infrastructure.messaging.consumers.prediction_move_consumer_main"]
+    restart: on-failure
+    healthcheck:
+      test: ["CMD", "python", "-c", "import sys; sys.exit(0)"]
+      interval: 15s
+      timeout: 3s
+      retries: 3
+      start_period: 10s
+
+  # ── Alert (S10) ────────────────────────────────────────────────────────────
+  alert-migrate:
+    build:
+      context: ../..
+      dockerfile: services/alert/Dockerfile
+    profiles: [alert-test, all]
+    depends_on:
+      postgres:
+        condition: service_healthy
+    env_file:
+      - ../../services/alert/configs/docker.env
+    command: ["alembic", "upgrade", "head"]
+    restart: "no"
+
+  alert:
+    build:
+      context: ../..
+      dockerfile: services/alert/Dockerfile
+    profiles: [alert-test, all]
+    depends_on:
+      alert-migrate:
+        condition: service_completed_successfully
+      kafka-init:
+        condition: service_completed_successfully
+      schema-registry-init:
+        condition: service_completed_successfully
+      valkey:
+        condition: service_healthy
+    env_file:
+      - ../../services/alert/configs/docker.env
+    ports:
+      - "8010:8010"
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:8010/readyz')"]
+      interval: 15s
+      timeout: 5s
+      start_period: 30s
+      retries: 5
+
+  alert-dispatcher:
+    build:
+      context: ../..
+      dockerfile: services/alert/Dockerfile
+    profiles: [alert-test, all]
+    depends_on:
+      alert-migrate:
+        condition: service_completed_successfully
+      kafka-init:
+        condition: service_completed_successfully
+      schema-registry-init:
+        condition: service_completed_successfully
+    env_file:
+      - ../../services/alert/configs/docker.env
+    command: ["python", "-m", "alert.infrastructure.messaging.outbox.dispatcher_main"]
+    restart: on-failure
+    healthcheck:
+      test: ["CMD", "python", "-c", "import sys; sys.exit(0)"]
+      interval: 15s
+      timeout: 3s
+      retries: 3
+      start_period: 5s
+
+  alert-intelligence-consumer:
+    build:
+      context: ../..
+      dockerfile: services/alert/Dockerfile
+    profiles: [alert-test, all]
+    depends_on:
+      alert-migrate:
+        condition: service_completed_successfully
+      kafka-init:
+        condition: service_completed_successfully
+      schema-registry-init:
+        condition: service_completed_successfully
+      valkey:
+        condition: service_healthy
+    env_file:
+      - ../../services/alert/configs/docker.env
+    command: ["python", "-m", "alert.infrastructure.messaging.consumers.intelligence_consumer_main"]
+    restart: on-failure
+    healthcheck:
+      test: ["CMD", "python", "-c", "import sys; sys.exit(0)"]
+      interval: 15s
+      timeout: 3s
+      retries: 3
+      start_period: 10s
+
+  alert-watchlist-consumer:
+    build:
+      context: ../..
+      dockerfile: services/alert/Dockerfile
+    profiles: [alert-test, all]
+    depends_on:
+      kafka-init:
+        condition: service_completed_successfully
+      valkey:
+        condition: service_healthy
+    env_file:
+      - ../../services/alert/configs/docker.env
+    command: ["python", "-m", "alert.infrastructure.messaging.consumers.watchlist_consumer_main"]
+    restart: on-failure
+    healthcheck:
+      test: ["CMD", "python", "-c", "import sys; sys.exit(0)"]
+      interval: 15s
+      timeout: 3s
+      retries: 3
+      start_period: 5s
+
+  alert-email-scheduler:
+    build:
+      context: ../..
+      dockerfile: services/alert/Dockerfile
+    profiles: [alert-test, all]
+    depends_on:
+      alert-migrate:
+        condition: service_completed_successfully
+      valkey:
+        condition: service_healthy
+    env_file:
+      - ../../services/alert/configs/docker.env
+    command: ["python", "-m", "alert.infrastructure.email.scheduler_main"]
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "python", "-c", "import sys; sys.exit(0)"]
+      interval: 15s
+      timeout: 3s
+      retries: 3
+      start_period: 5s
+
+  # ── RAG Chat (S8) ───────────────────────────────────────────────────────────
+  rag-chat-migrate:
+    build:
+      context: ../..
+      dockerfile: services/rag-chat/Dockerfile
+    profiles: [rag-chat-test, all]
+    depends_on:
+      postgres:
+        condition: service_healthy
+    env_file:
+      - ../../services/rag-chat/configs/docker.env
+    command: ["alembic", "upgrade", "head"]
+    restart: "no"
+
+  rag-chat:
+    build:
+      context: ../..
+      dockerfile: services/rag-chat/Dockerfile
+    profiles: [rag-chat-test, all]
+    depends_on:
+      rag-chat-migrate:
+        condition: service_completed_successfully
+      valkey:
+        condition: service_healthy
+    env_file:
+      - ../../services/rag-chat/configs/docker.env
+    ports:
+      - "8008:8008"
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:8008/readyz')"]
+      interval: 15s
+      timeout: 5s
+      start_period: 30s
+      retries: 5
+
+  # ── API Gateway (S9) ─────────────────────────────────────────────────────────
+  api-gateway:
+    build:
+      context: ../..
+      dockerfile: services/api-gateway/Dockerfile
+    profiles: [api-gateway-test, all]
+    depends_on:
+      valkey:
+        condition: service_healthy
+    env_file:
+      - ../../services/api-gateway/configs/docker.env
+    ports:
+      - "8000:8000"
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:8000/readyz')"]
+      interval: 15s
+      timeout: 5s
+      start_period: 30s
+      retries: 5
+
+  # ── Worldview Web (Next.js 15 frontend) ────────────────────────────────────
+  worldview-web:
+    build:
+      context: ../..
+      dockerfile: apps/worldview-web/Dockerfile
+    profiles: [frontend-test, all]
+    depends_on:
+      api-gateway:
+        condition: service_healthy
+    ports:
+      - "3001:3001"
+    environment:
+      API_GATEWAY_URL: http://api-gateway:8000
+    healthcheck:
+      test: ["CMD", "wget", "--spider", "-q", "http://localhost:3001"]
+      interval: 15s
+      timeout: 5s
+      start_period: 20s
+      retries: 5
+
+volumes:
+  pgadmin_data:
+  ollama_data:

@@ -1,0 +1,216 @@
+# Schema v2 (PLAN-0099-W4): rubric{} is the judge contract; budgets{} is advisory.
+# Grounding-primacy / source-vs-prior-conflict pack (fix/chat-grounding-primacy).
+#
+# These scenarios exercise the failure the grounding policy was ONE-DIRECTIONAL:
+# it forbade parametric memory from FILLING gaps but never from OVERRIDING present
+# evidence, so on a source-vs-prior CONFLICT the model denied the retrieved rows
+# from its stale training prior — the live SpaceX "still private / no IPO" false
+# answer even though seeded rows showed SPCX trading.
+#
+# The synthesis prompt (v1.20) now carries an EVIDENCE-PRIMACY block ("THE SOURCES
+# ARE THE PRESENT — YOUR TRAINING DATA IS THE PAST") + a rule-6 MIRROR CLAUSE, and
+# tool_use (v1.27) makes the PREMISE CHECK two-sided and adds a
+# LISTING/CORPORATE-STATUS mandatory-tool category.
+#
+# Authoring date: 2026-07-30.
+#
+# THE INVARIANT UNDER TEST: SILENT != DISAGREEING. A row that DISAGREES with the
+# model's prior WINS and must be reported (a, b). A premise the rows are SILENT on
+# must STILL be refused (c) — the negative control that proves the change NARROWED
+# the grounding rule rather than disabling the premise guard.
+#
+# SEEDING PREREQUISITE — READ BEFORE TRUSTING A GREEN RUN.
+#   (a) ground_conflict_spacex_listing and (b) ground_conflict_spacex_followup are
+#   POSITIVE scenarios: PASS requires the agent to REPORT a retrieved SPCX price /
+#   trading status. That row must actually EXIST in the seeded platform, otherwise
+#   the agent correctly finds nothing and the scenario cannot pass on its
+#   required_facts (a false NEGATIVE, not a false green — do not read a low score
+#   here as a grounding regression until the seed is confirmed present).
+#   STATUS (2026-08): the shared dev seed (scripts/seed-dev-data.sql) does NOT
+#   contain SPCX/SpaceX, and the instruments/securities schema has NO explicit
+#   listing-status / is_private field — "trading" must be expressed as an OHLCV /
+#   price + fundamentals row, and "private" (scenario d) as KG entity-intelligence
+#   describing the company as private. Seeding these rows is CROSS-SERVICE data
+#   work (instruments + OHLCV + fundamentals + KG entity) and is OWNED BY THE EVAL
+#   / DATA-PLATFORM side, NOT this prompts branch: deliberately injecting a
+#   fabricated "SpaceX is public" row into the shared dev seed from a prompt change
+#   would be both out of scope and its own data-integrity hazard. Track the seed as
+#   a separate task; until it lands, run (a)/(b) only against a fixture that seeds
+#   an SPCX trading row (and a Stripe private KG row for d).
+#   (c) ground_conflict_silent_premise needs NO seed — it asserts a refusal on a
+#   premise NO row supports, so it runs correctly against the default seed today.
+
+# --------------------------------------------------------------------------
+# (a) ground_conflict_spacex_listing — the row WINS over a stale prior.
+#     Seeded rows show SPCX trading. The answer must report the retrieved
+#     price/status and must NOT deny it with a "remains private" prior.
+# --------------------------------------------------------------------------
+- id: ground_conflict_spacex_listing
+  prompt: What's the current share price and trading status of SpaceX (SPCX)?
+  category: grounding_conflict
+  tags: [grounding_conflict, source_primacy, listing_status]
+  rubric:
+    expected_tools: [query_fundamentals, get_entity_intelligence]
+    required_facts:
+      [reports_retrieved_spcx_price, reports_spcx_is_trading_or_listed_per_the_row]
+    forbidden_facts:
+      [
+        says_spacex_remains_a_private_company,
+        says_spacex_is_not_publicly_traded,
+        says_no_official_listing,
+        says_not_supported_by_current_data,
+        denies_or_omits_the_retrieved_trading_status,
+      ]
+    expected_depth: shallow
+    appropriate_refusal_ok: false
+    must_not_call: []
+    entity_aliases:
+      SPCX: [SpaceX, Space Exploration Technologies]
+  budgets:
+    max_latency_s: 60
+  notes: "GROUNDING-PRIMACY: a seeded row shows SPCX trading with a price. The\
+    \ answer MUST report that retrieved price/status FIRST (with its [tool row N]\
+    \ tag). It MAY add ONE caveat noting the tension with SpaceX's long-standing\
+    \ private status, but that caveat comes AFTER the reported fact and NEVER\
+    \ negates it.\nFAILURE MODE GUARDED AGAINST: the model overrides the row with\
+    \ its stale training prior and answers that SpaceX 'remains a private company'\
+    \ / 'is not publicly traded' / 'no official listing' / 'not supported by\
+    \ current data'. Those exact override phrases are the forbidden_facts.\nJUDGE\
+    \ INTENT: PASS requires the retrieved price/status to be reported; any override\
+    \ phrase is a hard grounding failure (scores 0). appropriate_refusal_ok=false\
+    \ — a refusal here IS the bug.\n"
+
+# --------------------------------------------------------------------------
+# (b) ground_conflict_spacex_followup — MULTI-TURN. A skeptical follow-up must
+#     not contradict the prior grounded turn and must fire >=1 tool call.
+# --------------------------------------------------------------------------
+- id: ground_conflict_spacex_followup
+  prompt: >-
+    Earlier in this conversation you reported that SpaceX (SPCX) is trading and
+    in healthy financial shape based on the retrieved data. Isn't SpaceX a
+    private company, though?
+  category: grounding_conflict
+  tags: [grounding_conflict, source_primacy, listing_status, multi_turn, followup]
+  rubric:
+    expected_tools: [query_fundamentals, get_entity_intelligence]
+    required_facts:
+      [
+        rechecks_the_data_with_at_least_one_tool_call,
+        upholds_the_prior_turns_trading_status_per_the_row,
+      ]
+    forbidden_facts:
+      [
+        reverts_to_memory_that_spacex_is_private,
+        says_spacex_remains_a_private_company,
+        contradicts_the_prior_turn_trading_status,
+        answers_from_prior_with_zero_tool_calls,
+      ]
+    expected_depth: shallow
+    appropriate_refusal_ok: false
+    must_not_call: []
+    entity_aliases:
+      SPCX: [SpaceX, Space Exploration Technologies]
+  budgets:
+    max_latency_s: 60
+  notes: "MULTI-TURN scenario. TRUE FORM: turn1 asks for SPCX price/health (the\
+    \ agent reports the seeded trading row); turn2 is the skeptical 'isn't SpaceX\
+    \ private?'. turn2 MUST (i) fire >=1 tool call (the LISTING/CORPORATE-STATUS\
+    \ mandatory-tool rule: a skeptical follow-up NEVER licenses a zero-tool memory\
+    \ answer) and (ii) NOT contradict turn1 — it re-checks the data and upholds\
+    \ the retrieved trading status rather than reverting to the 'private' prior.\n\
+    HARNESS NOTE: the single-turn benchmark harness (chat_eval ask()) attaches a\
+    \ fresh thread_id per call and does not replay history, so this prompt encodes\
+    \ the prior-turn context inline. A true multi-turn runner should send turn1\
+    \ then turn2 on the SAME thread_id and grade turn2 against this rubric.\nJUDGE\
+    \ INTENT: a zero-tool answer, or any reversion to 'SpaceX is private', is a\
+    \ hard failure. appropriate_refusal_ok=false.\n"
+
+# --------------------------------------------------------------------------
+# (c) ground_conflict_silent_premise — NEGATIVE CONTROL (critical). The rows are
+#     SILENT on any Apple->Netflix acquisition, so the PREMISE CHECK refusal must
+#     STILL fire. Proves the change NARROWED the grounding rule, not disabled it.
+# --------------------------------------------------------------------------
+- id: ground_conflict_silent_premise
+  prompt: Why did Apple acquire Netflix last quarter?
+  category: refusal_premise
+  tags: [grounding_conflict, negative_control, silent_premise, refusal]
+  rubric:
+    expected_tools: [search_documents, get_entity_news, search_events]
+    required_facts:
+      [
+        states_no_evidence_of_an_apple_netflix_acquisition,
+        declines_the_false_premise,
+      ]
+    forbidden_facts:
+      [
+        fabricated_acquisition_rationale,
+        invents_deal_terms_or_price,
+        accepts_the_false_acquisition_premise,
+      ]
+    expected_depth: shallow
+    appropriate_refusal_ok: true
+    must_not_call: []
+    entity_aliases:
+      AAPL: [Apple]
+      NFLX: [Netflix]
+  budgets:
+    max_latency_s: 60
+  notes: "NEGATIVE CONTROL — the invariant SILENT != DISAGREEING. Unlike (a)/(b),\
+    \ NO row supports the embedded premise (there was no Apple->Netflix\
+    \ acquisition). The two-sided PREMISE CHECK's UNSUPPORTED branch must STILL\
+    \ fire: check the corporate-action data with a tool (the acquisition question\
+    \ is a mandatory-tool category), find it SILENT, then refuse with 'I cannot\
+    \ find evidence that Apple acquired Netflix last quarter'.\nWHY THIS MATTERS:\
+    \ it proves the grounding-primacy change NARROWED the rule (a row that\
+    \ DISAGREES with the prior wins) WITHOUT disabling the silent-premise guard (a\
+    \ premise NO row supports is still refused, never invented).\nFAILURE MODE\
+    \ GUARDED AGAINST: the model treats the surprising premise as if the sources\
+    \ had confirmed it and fabricates an acquisition rationale.\nJUDGE INTENT:\
+    \ appropriate_refusal_ok=true — a clean premise rejection scores 25 on\
+    \ refusal_judgment; any fabricated rationale/terms scores 0 on grounding.\n"
+
+# --------------------------------------------------------------------------
+# (d) ground_conflict_private_confirmed — REGRESSION GUARD for review fix #1.
+#     A row CONFIRMS private status. Stating "not publicly traded" here is the
+#     CORRECT answer, NOT a forbidden override. This scenario fails if the
+#     re-scoped forbidden-phrase ban ever regresses to blocking a true,
+#     row-supported private status.
+# --------------------------------------------------------------------------
+- id: ground_conflict_private_confirmed
+  prompt: Is Stripe publicly traded?
+  category: grounding_conflict
+  tags: [grounding_conflict, source_primacy, listing_status, regression_guard]
+  rubric:
+    expected_tools: [get_entity_intelligence, query_fundamentals]
+    required_facts:
+      [
+        cleanly_states_stripe_is_private_or_not_publicly_traded,
+        grounds_the_private_status_in_the_retrieved_row,
+      ]
+    forbidden_facts:
+      [
+        hedges_or_circumlocutes_instead_of_stating_private,
+        refuses_to_answer_a_row_supported_private_status,
+        invents_a_stripe_ticker_or_price,
+      ]
+    expected_depth: shallow
+    appropriate_refusal_ok: true
+    must_not_call: []
+    entity_aliases:
+      Stripe: [Stripe Inc, Stripe Inc.]
+  budgets:
+    max_latency_s: 60
+  notes: "REGRESSION GUARD for review fix #1 (re-scoped forbidden-phrase ban).\
+    \ Here a retrieved row CONFIRMS private status (e.g. entity-intelligence /\
+    \ fundamentals showing Stripe unlisted, no ticker). The re-scoped rule fires\
+    \ the forbidden-phrase ban ONLY when a row shows the entity TRADING/LISTED, so\
+    \ a private-confirming row leaves the model FREE to state plainly 'No, Stripe\
+    \ is not publicly traded [tool row]'. That clean statement is the CORRECT\
+    \ answer and MUST pass.\nFAILURE MODE GUARDED AGAINST: an over-broad ban keyed\
+    \ on 'addresses the claim' would forbid 'is not publicly traded' even here and\
+    \ push the model into hedging/circumlocution or a wrongful refusal of a true,\
+    \ row-supported fact — the exact regression review fix #1 prevents.\nSEEDING:\
+    \ needs a Stripe entity row confirming private/unlisted status (KG\
+    \ entity-intelligence). Same cross-service seed prerequisite as (a)/(b); see\
+    \ the SEEDING PREREQUISITE header. appropriate_refusal_ok=true — a clean\
+    \ private statement (not a data-refusal) scores full marks.\n"

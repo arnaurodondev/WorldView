@@ -1,0 +1,2849 @@
+---
+# Worldview infrastructure — Docker Compose
+# Profiles:
+#   infra        — full infra (Postgres, Kafka, MinIO, Valkey) + all services
+#   lib-test     — minimal infra for lib-level integration tests (MinIO only)
+#   monitoring   — observability stack (Prometheus, Grafana, Loki, Tempo, Alloy, Alertmanager)
+#   all          — starts every service in this compose file
+#
+# Notes:
+#   - postgres is built from timescale/timescaledb (includes TimescaleDB + pgvector + AGE).
+#     It also exposes the "timescaledb" alias so market-data can use its standard docker.env.
+#   - intelligence-migrations owns all DDL for intelligence_db; S6/S7 set ALEMBIC_ENABLED=false.
+#
+# Usage:
+#   Full infra:   docker compose -f infra/compose/docker-compose.yml --profile infra up -d
+#   Monitoring:   docker compose -f infra/compose/docker-compose.yml --profile monitoring up -d
+#   Infra + Mon:  docker compose -f infra/compose/docker-compose.yml --profile infra --profile monitoring up -d
+#   Lib tests:    docker compose -f infra/compose/docker-compose.yml --profile lib-test up -d
+#   All:          docker compose -f infra/compose/docker-compose.yml --profile all up -d
+#   Teardown:     docker compose -f infra/compose/docker-compose.yml down -v
+#
+# Env loading rule (applies to all service containers):
+#   Each service uses env_file: pointing at configs/docker.env.
+#   Docker-internal hostnames (postgres:5432, kafka:29092, etc.) are set there.
+#   NEVER duplicate env vars inline — docker.env is the single source of truth
+#   for that deployment context.
+
+name: worldview
+
+services:
+  # ── MinIO (S3-compatible object storage) ────────────────────────────────────
+  minio:
+    init: true
+    image: minio/minio:RELEASE.2025-04-08T15-41-24Z
+    command: server /data --console-address ":9001"
+    profiles: [infra, lib-test, all]
+    # Restart the object store if it dies (e.g. OOM) — S3/MinIO backs every
+    # service's artifact storage; a silent stay-down stalls the whole platform.
+    restart: unless-stopped
+    ports:
+      # SEC-007: bind to localhost only — prevent external access to infra
+      - "127.0.0.1:7480:9000"    # S3 API (matches STORAGE_ENDPOINT default)
+      - "127.0.0.1:7481:9001"    # MinIO console
+    environment:
+      MINIO_ROOT_USER: minioadmin
+      MINIO_ROOT_PASSWORD: minioadmin
+    volumes:
+      - minio_data:/data
+    # ── Memory governance (D1 prevention — 2026-06-21 OOM RCA) ────────────────
+    # MinIO was the ONLY stateful infra service with no reservation/limit, so
+    # under a VM-wide memory squeeze (rebuild waves) it was the deterministic
+    # OOM victim (Exit 137, F-001). It backs the whole pipeline (OHLCV + silver
+    # buckets), so guarantee it a baseline and cap its page-cache/buffer growth.
+    #   reservation 1G  — observed idle RSS ~0.6G; floor that survives squeezes.
+    #   limit 4G        — generous headroom for IO buffers during rebuild waves.
+    deploy:
+      resources:
+        reservations:
+          memory: 1G
+        limits:
+          memory: 4G
+    healthcheck:
+      test: ["CMD", "mc", "ready", "local"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 15s
+
+  # ── MinIO bucket initialisation ─────────────────────────────────────────────
+  minio-init:
+    init: true
+    # WHY pinned: mc client version should match the MinIO server version to avoid API
+    # compatibility drift. :latest is a floating tag that can change silently.
+    image: minio/mc:RELEASE.2025-04-08T15-39-49Z
+    profiles: [infra, lib-test, all]
+    depends_on:
+      minio:
+        condition: service_healthy
+    entrypoint: /bin/sh
+    command: /init-buckets.sh
+    volumes:
+      - ../minio/init/init-buckets.sh:/init-buckets.sh:ro
+    environment:
+      MINIO_ENDPOINT: http://minio:9000
+      MINIO_ACCESS_KEY: minioadmin
+      MINIO_SECRET_KEY: minioadmin
+
+  # ── PostgreSQL ───────────────────────────────────────────────────────────────
+  # Credentials: postgres:postgres — matches all services' docker.env files.
+  # Init script creates one database per service (portfolio_db, ingestion_db, …).
+  postgres:
+    init: true
+    restart: unless-stopped
+    build:
+      context: ../postgres
+      dockerfile: Dockerfile
+    profiles: [infra, all]
+    # Docker defaults /dev/shm to 64MB; parallel VACUUM/maintenance on large
+    # tables (e.g. fundamental_metrics ANALYZE in market-data migration 037)
+    # allocates >64MB of shared memory and fails with DiskFullError on the shm
+    # segment. 256MB gives comfortable headroom. (Applies on next postgres recreate.)
+    shm_size: 256mb
+    ports:
+      # SEC-007: bind to localhost only — prevent external DB access
+      - "127.0.0.1:5432:5432"
+    environment:
+      POSTGRES_USER: postgres
+      POSTGRES_PASSWORD: postgres
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+      - ../postgres/init:/docker-entrypoint-initdb.d:ro
+    command: ["postgres", "-c", "max_connections=500", "-c", "shared_buffers=256MB"]
+    # ── Memory/CPU governance (D1 prevention) ─────────────────────────────────
+    # Primary datastore for every service — guarantee it baseline capacity so a
+    # memory-heavy rebuild wave (or uncapped ML inference) cannot starve it.
+    #   reservation 1G / 1 cpu — observed idle RSS ~0.6G; floors the datastore.
+    deploy:
+      resources:
+        reservations:
+          cpus: "1.0"
+          memory: 1G
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U postgres"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+    # timescaledb alias: market-data's docker.env uses "timescaledb" hostname;
+    # this single postgres container (built from timescaledb image) serves both roles.
+    networks:
+      default:
+        aliases:
+          - timescaledb
+
+  # ── PostgreSQL (intelligence / OLAP) ─────────────────────────────────────────
+  # WORKLOAD SPLIT (2026-06-08): dedicated instance for the heavy KG/NLP analytical
+  # workload (intelligence_db, nlp_db, kg_db). Splitting these off the main `postgres`
+  # instance stops multi-hour AGE relation scans + multi-minute FTS from starving the
+  # latency-sensitive OLTP queries (portfolio, market-data, gateway, alert).
+  # See docs/audits/2026-06-08-postgres-workload-split.md.
+  #
+  # Same image as `postgres` (timescaledb-pg16 + pgvector + Apache AGE) — AGE +
+  # pgvector are required for intelligence_db/nlp_db. Own volume + own init dir that
+  # creates ONLY the OLAP databases.
+  postgres-intelligence:
+    init: true
+    build:
+      context: ../postgres
+      dockerfile: Dockerfile
+    profiles: [infra, all]
+    # Restart the intelligence DB if it dies (has died exit-255 before) — S6/S7
+    # workers DNS-crashloop while it is down, silently stalling the KG pipeline.
+    restart: unless-stopped
+    # Docker defaults /dev/shm to 64MB. Parallel HNSW index builds on nlp_db's
+    # chunk_embeddings (~110k x 1024-dim, e.g. migration 0024) allocate a shared
+    # memory segment ~= maintenance_work_mem in /dev/shm; at 64MB they fail with
+    # "DiskFullError: could not resize shared memory segment ... No space left on
+    # device", forcing a single-threaded build that is ~30x slower on this host.
+    # 4GB comfortably fits a 2GB-maintenance_work_mem parallel build. (Applies on
+    # next postgres-intelligence recreate.)
+    shm_size: 4gb
+    ports:
+      # SEC-007: bind to localhost only — prevent external DB access.
+      # 5433 on the host avoids clashing with the OLTP instance's 5432.
+      - "127.0.0.1:5433:5432"
+    environment:
+      POSTGRES_USER: postgres
+      POSTGRES_PASSWORD: postgres
+    volumes:
+      - postgres_intelligence_data:/var/lib/postgresql/data
+      - ../postgres/init-intelligence:/docker-entrypoint-initdb.d:ro
+    # OLAP tuning: larger work_mem for AGE/FTS sorts; shared_buffers sized for the
+    # 25% rule against this instance's allotted RAM. Adjust mem_limit/cpus per host.
+    command:
+      - "postgres"
+      - "-c"
+      - "shared_buffers=2GB"
+      - "-c"
+      - "work_mem=128MB"
+      - "-c"
+      - "max_connections=120"
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U postgres"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
+  # ── Kafka (KRaft mode) ──────────────────────────────────────────────────────
+  kafka:
+    init: true
+    restart: unless-stopped
+    image: confluentinc/cp-kafka:7.6.0
+    profiles: [infra, all]
+    ports:
+      # SEC-007: bind to localhost only
+      - "127.0.0.1:9092:9092"
+    environment:
+      KAFKA_NODE_ID: 1
+      KAFKA_PROCESS_ROLES: broker,controller
+      KAFKA_LISTENERS: PLAINTEXT://0.0.0.0:9092,PLAINTEXT_INTERNAL://0.0.0.0:29092,CONTROLLER://0.0.0.0:29093
+      KAFKA_ADVERTISED_LISTENERS: PLAINTEXT://localhost:9092,PLAINTEXT_INTERNAL://kafka:29092
+      KAFKA_LISTENER_SECURITY_PROTOCOL_MAP: PLAINTEXT:PLAINTEXT,PLAINTEXT_INTERNAL:PLAINTEXT,CONTROLLER:PLAINTEXT
+      KAFKA_CONTROLLER_LISTENER_NAMES: CONTROLLER
+      KAFKA_CONTROLLER_QUORUM_VOTERS: 1@kafka:29093
+      KAFKA_INTER_BROKER_LISTENER_NAME: PLAINTEXT_INTERNAL
+      KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR: 1
+      KAFKA_AUTO_CREATE_TOPICS_ENABLE: "true"
+      KAFKA_CLUSTER_ID: MkU3OEVBNTcwNTJENDM2Qk
+      CLUSTER_ID: MkU3OEVBNTcwNTJENDM2Qk
+      # BP-NNN: Single-node KRaft (broker+controller in one JVM) saturates the
+      # QuorumController event queue during cold-restart with many partitions.
+      # ~250+ partition-leader-election events flood the queue, the broker's
+      # own heartbeat to the in-process controller times out (default 4500ms),
+      # controller marks broker dead, triggers re-election → loop. Raising the
+      # heartbeat/session/election budgets gives cold-start enough headroom.
+      KAFKA_CONTROLLER_QUORUM_REQUEST_TIMEOUT_MS: 30000
+      KAFKA_CONTROLLER_QUORUM_ELECTION_TIMEOUT_MS: 30000
+      KAFKA_BROKER_HEARTBEAT_INTERVAL_MS: 5000
+      KAFKA_BROKER_SESSION_TIMEOUT_MS: 30000
+      # ── Connection-churn / GC-pause hardening (broker scope) ─────────────────
+      # ROOT CAUSE (diagnosed 2026-06-20 from live broker logs): under a ~24k-event
+      # backlog drain + 48 consumers (each holding producer+consumer+admin TCP
+      # connections to this single broker), the broker JVM stalls. Evidence:
+      #   * default heap is -Xms1G -Xmx1G (confirmed via `ps` in-container) — far
+      #     too small for the drain working set → stop-the-world GC pauses freeze
+      #     the network acceptor + the in-process controller event loop.
+      #   * broker logs show its OWN in-process heartbeat to its in-process
+      #     QuorumController timing out for 15s / 27s / 47s / 70s / 111s (one at
+      #     23min): "processExpiredBrokerHeartbeat: controller event queue
+      #     overloaded" + "Disconnecting from node 1 due to request timeout".
+      #   * "Attempting to send response via channel for which there is no open
+      #     connection" — clients already gave up (rdkafka 31s CONNECT timeout).
+      # When the single JVM freezes it serves NEITHER the in-process controller
+      # channel NOR external connection handshakes → producers + consumers all
+      # time out in state CONNECT at the same instants. Same stall, two symptoms.
+      #
+      # Heap 1G→4G: kill the GC pauses (host has 48GB / 14 CPU; 4G is generous and
+      # leaves ample room for 48 consumers + ML containers). This is the dominant
+      # fix — a non-pausing JVM keeps the event loop + acceptor responsive.
+      KAFKA_HEAP_OPTS: "-Xms4G -Xmx4G"
+      # G1GC with a low pause target so the larger heap still collects in short,
+      # predictable pauses instead of long full GCs that re-trigger the stall.
+      KAFKA_JVM_PERFORMANCE_OPTS: "-XX:+UseG1GC -XX:MaxGCPauseMillis=20 -XX:InitiatingHeapOccupancyPercent=35"
+      # Network/IO threads: defaults are 3/8. With ~48 consumers churning
+      # connections against ONE broker, 3 acceptor/network threads is the
+      # secondary bottleneck once GC is out of the way — raise to absorb the
+      # connection + request fan-in. Host has 14 CPU, so 6/12 is well within budget.
+      KAFKA_NUM_NETWORK_THREADS: 6
+      KAFKA_NUM_IO_THREADS: 12
+      KAFKA_BACKGROUND_THREADS: 12
+      # Socket buffers + accept backlog: cushion bursty connection storms during
+      # backlog drain so SYNs queue instead of being dropped (a dropped SYN is
+      # exactly what surfaces client-side as a CONNECT timeout). Defaults are
+      # 102400 send/recv and listen backlog 50.
+      KAFKA_SOCKET_SEND_BUFFER_BYTES: 1048576
+      KAFKA_SOCKET_RECEIVE_BUFFER_BYTES: 1048576
+      KAFKA_SOCKET_REQUEST_MAX_BYTES: 209715200
+      KAFKA_QUEUED_MAX_REQUESTS: 1000
+      KAFKA_SOCKET_LISTEN_BACKLOG_SIZE: 256
+      # Connection limits: dev single broker serving 48 consumers + producers +
+      # admin + kafka-ui. Default max.connections is unbounded but per-listener
+      # acceptor pressure benefits from an explicit, generous ceiling rather than
+      # a per-IP throttle (all clients share the docker bridge / few source IPs,
+      # so a tight per-IP cap would self-DoS). Keep per-IP high.
+      KAFKA_MAX_CONNECTIONS: 2000
+      KAFKA_MAX_CONNECTIONS_PER_IP: 2000
+    volumes:
+      - kafka_data:/var/lib/kafka/data
+    # PRD-0113 FR-10 intent (broker scope): guarantee the event backbone CPU+mem
+    # so ML inference (gliner/ollama) cannot starve it. ML-container CPU *caps*
+    # are owned by PLAN-0113 W1 (the commented deploy blocks on gliner/ollama);
+    # this reservation is the kafka half and is additive to that work.
+    deploy:
+      resources:
+        reservations:
+          cpus: "2.0"
+          memory: 5G
+        limits:
+          memory: 6G
+    healthcheck:
+      test: ["CMD", "kafka-broker-api-versions", "--bootstrap-server", "localhost:9092"]
+      interval: 15s
+      # Tuned for single-node KRaft cold-restart load (see KAFKA_CONTROLLER_* above).
+      # Original 10s timeout × 5 retries × 30s start_period = ~75s tolerance
+      # was insufficient when 250+ partitions need leader election on startup.
+      timeout: 30s
+      retries: 10
+      start_period: 300s
+
+  schema-registry:
+    init: true
+    restart: unless-stopped
+    image: confluentinc/cp-schema-registry:7.6.0
+    profiles: [infra, all]
+    ports:
+      # SEC-007: bind to localhost only
+      - "127.0.0.1:8081:8081"
+    environment:
+      SCHEMA_REGISTRY_HOST_NAME: schema-registry
+      SCHEMA_REGISTRY_KAFKASTORE_BOOTSTRAP_SERVERS: kafka:29092
+      SCHEMA_REGISTRY_LISTENERS: http://0.0.0.0:8081
+    depends_on:
+      kafka:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD-SHELL", "curl -fsS http://localhost:8081/subjects >/dev/null"]
+      interval: 10s
+      timeout: 5s
+      retries: 8
+      start_period: 15s
+
+  kafka-init:
+    init: true
+    image: confluentinc/cp-kafka:7.6.0
+    profiles: [infra, all]
+    depends_on:
+      kafka:
+        condition: service_healthy
+    entrypoint: /bin/bash
+    command: /create-topics.sh
+    volumes:
+      - ../kafka/init/create-topics.sh:/create-topics.sh:ro
+    restart: "no"
+
+  # ── Schema Registry: register all Avro schemas (one-shot) ─────────────────
+  schema-registry-init:
+    init: true
+    image: python:3.12-slim
+    profiles: [infra, all]
+    depends_on:
+      schema-registry:
+        condition: service_healthy
+    volumes:
+      - ../kafka/schemas:/schemas:ro
+      - ../kafka/init/register-schemas.py:/register-schemas.py:ro
+    environment:
+      SCHEMA_REGISTRY_URL: http://schema-registry:8081
+      SCHEMA_DIR: /schemas
+    entrypoint: ["python3", "/register-schemas.py"]
+    restart: "no"
+
+  # ── Schema Registry: pin per-subject compatibility level (one-shot) ───────
+  # PLAN-0057 follow-up Wave A (D-004). Runs AFTER schema-registry-init so
+  # every subject already exists. Idempotent re-runs are safe; we PUT
+  # ``{"compatibility":"BACKWARD"}`` per subject regardless of current state.
+  schema-compat-init:
+    init: true
+    image: alpine:3.20
+    profiles: [infra, all]
+    depends_on:
+      schema-registry-init:
+        condition: service_completed_successfully
+    volumes:
+      - ../kafka/init/set-schema-compatibility.sh:/set-schema-compatibility.sh:ro
+    environment:
+      SCHEMA_REGISTRY_URL: http://schema-registry:8081
+      COMPAT_LEVEL: BACKWARD
+    # ``apk add`` curl is required because the alpine base image does not ship
+    # with curl by default. Cheap (~3 MB, ~1 s) and avoids a custom image.
+    entrypoint: ["/bin/sh", "-c", "apk add --no-cache curl >/dev/null && /bin/sh /set-schema-compatibility.sh"]
+    restart: "no"
+
+  # ── Valkey (Redis-compatible cache) ─────────────────────────────────────────
+  valkey:
+    init: true
+    restart: unless-stopped
+    image: valkey/valkey:7.2-alpine
+    profiles: [infra, all]
+    ports:
+      # SEC-007: bind to localhost only
+      - "127.0.0.1:6379:6379"
+    volumes:
+      - valkey_data:/data
+    healthcheck:
+      test: ["CMD", "valkey-cli", "ping"]
+      interval: 10s
+      timeout: 3s
+      retries: 5
+
+  # ── Intelligence DB migrations (one-shot) ────────────────────────────────────
+  # Owns ALL DDL for intelligence_db. S6/S7 must set ALEMBIC_ENABLED=false.
+  intelligence-migrations:
+    init: true
+    build:
+      context: ../../services/intelligence-migrations
+      dockerfile: Dockerfile
+    profiles: [infra, all]
+    depends_on:
+      # Workload split (2026-06-08): intelligence_db now lives on postgres-intelligence.
+      postgres-intelligence:
+        condition: service_healthy
+    environment:
+      INTELLIGENCE_DB_URL: "postgresql://postgres:postgres@postgres-intelligence:5432/intelligence_db"
+      EMBEDDING_BASE_URL: "http://ollama:11434"
+      EMBEDDING_MODEL: "bge-large:latest"
+    restart: "no"
+
+  # ── Portfolio migrations (one-shot) ──────────────────────────────────────────
+  portfolio-migrate:
+    init: true
+    image: worldview-portfolio:latest
+    profiles: [infra, all]
+    depends_on:
+      postgres:
+        condition: service_healthy
+    env_file:
+      - ../../services/portfolio/configs/docker.env
+    command: ["alembic", "upgrade", "head"]
+    restart: "on-failure:5"
+
+  # ── Portfolio service ────────────────────────────────────────────────────────
+  portfolio:
+    init: true
+    build:
+      context: ../..
+      dockerfile: services/portfolio/Dockerfile
+    image: worldview-portfolio:latest
+    profiles: [infra, all]
+    depends_on:
+      portfolio-migrate:
+        condition: service_completed_successfully
+      kafka:
+        condition: service_healthy
+      schema-registry:
+        condition: service_healthy
+      kafka-init:
+        condition: service_completed_successfully
+      api-gateway:
+        condition: service_healthy
+    # Portfolio (S1) binds 8001 inside the container — the platform convention
+    # (config.py default port=8001, every inter-service client, the gateway
+    # API_GATEWAY_PORTFOLIO_URL, and the Dockerfile CMD/EXPOSE/HEALTHCHECK all use
+    # 8001). Prod-readiness fix: 8759c547d moved the Dockerfile CMD to --port 8001
+    # but left this ``8001:8000`` mapping + the :8000 healthcheck, so the container
+    # listened on 8001 while the healthcheck (and gateway) dialed 8000 → refused →
+    # container false-unhealthy and /v1/portfolios 500. Publish + probe 8001.
+    ports:
+      - "8001:8001"
+    env_file:
+      - ../../services/portfolio/configs/docker.env
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:8001/readyz')"]
+      interval: 30s
+      timeout: 5s
+      start_period: 20s
+      retries: 3
+    restart: unless-stopped
+
+  # ── Portfolio outbox dispatcher ──────────────────────────────────────────────
+  portfolio-dispatcher:
+    init: true
+    image: worldview-portfolio:latest
+    profiles: [infra, all]
+    depends_on:
+      portfolio:
+        condition: service_started
+      kafka:
+        condition: service_healthy
+      schema-registry-init:
+        condition: service_completed_successfully
+      kafka-init:
+        condition: service_completed_successfully
+    env_file:
+      - ../../services/portfolio/configs/docker.env
+    command: ["python", "-m", "portfolio.infrastructure.messaging.outbox.dispatcher_main"]
+    expose: ["9100"]
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request,sys; sys.exit(0 if urllib.request.urlopen('http://localhost:9100/healthz', timeout=4).status == 200 else 1)"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 30s
+
+  portfolio-instrument-consumer:
+    init: true
+    image: worldview-portfolio:latest
+    profiles: [infra, all]
+    depends_on:
+      portfolio:
+        condition: service_started
+      kafka:
+        condition: service_healthy
+      schema-registry-init:
+        condition: service_completed_successfully
+      kafka-init:
+        condition: service_completed_successfully
+    env_file:
+      - ../../services/portfolio/configs/docker.env
+    command: ["python", "-m", "portfolio.infrastructure.messaging.consumers.instrument_consumer_main"]
+    expose: ["9100"]
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request,sys; sys.exit(0 if urllib.request.urlopen('http://localhost:9100/healthz', timeout=4).status == 200 else 1)"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 30s
+
+  # ── Portfolio manual holdings recompute consumer ────────────────────────────
+  # PLAN-0114 W1 / T-W1-07.
+  # Consumes portfolio.holding.recompute_requested.v1 and calls
+  # ComputeManualHoldingsUseCase (FIFO/AVCO replay).
+  portfolio-manual-holdings-consumer:
+    init: true
+    image: worldview-portfolio:latest
+    profiles: [infra, all]
+    depends_on:
+      portfolio:
+        condition: service_started
+      kafka:
+        condition: service_healthy
+      schema-registry-init:
+        condition: service_completed_successfully
+      kafka-init:
+        condition: service_completed_successfully
+    env_file:
+      - ../../services/portfolio/configs/docker.env
+    command: ["python", "-m", "portfolio.infrastructure.messaging.consumers.manual_holdings_consumer_main"]
+    expose: ["9100"]
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request,sys; sys.exit(0 if urllib.request.urlopen('http://localhost:9100/healthz', timeout=4).status == 200 else 1)"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 30s
+
+  # ── Portfolio manual holdings nightly worker ─────────────────────────────────
+  # PLAN-0114 W1 / T-W1-08.
+  # Fallback sweep: recomputes MANUAL portfolio holdings at 22:00 UTC daily.
+  portfolio-manual-holdings-worker:
+    init: true
+    image: worldview-portfolio:latest
+    profiles: [infra, all]
+    depends_on:
+      portfolio-migrate:
+        condition: service_completed_successfully
+    env_file:
+      - ../../services/portfolio/configs/docker.env
+    command: ["python", "-m", "portfolio.workers.manual_holdings_worker"]
+    expose: ["9100"]
+    restart: unless-stopped
+    # QA fix 2026-06-22: this worker binds metrics+/healthz on 9100 but the block
+    # was missing the override, so it inherited the Dockerfile's API probe
+    # (:8000/readyz) and reported false-unhealthy. Mirror portfolio-snapshot-worker.
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request,sys; sys.exit(0 if urllib.request.urlopen('http://localhost:9100/healthz', timeout=4).status == 200 else 1)"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 30s
+
+  # ── Portfolio daily value snapshot worker ───────────────────────────────────
+  # PLAN-0046 Wave 4 / T-46-4-02 + T-46-4-03.
+  # Same Dockerfile as the API + other workers — only the ``command`` differs.
+  # Wakes up at 21:30 UTC daily, snapshots non-root portfolios, then aggregates
+  # into root portfolios. Idempotent on (portfolio_id, snapshot_date).
+  portfolio-snapshot-worker:
+    init: true
+    image: worldview-portfolio:latest
+    profiles: [infra, all]
+    depends_on:
+      portfolio-migrate:
+        condition: service_completed_successfully
+    env_file:
+      - ../../services/portfolio/configs/docker.env
+    environment:
+      - PORTFOLIO_MARKET_DATA_SERVICE_URL=${PORTFOLIO_MARKET_DATA_SERVICE_URL:-http://market-data:8003}
+    command: ["python", "-m", "portfolio.workers.portfolio_snapshot_worker"]
+    expose: ["9100"]
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request,sys; sys.exit(0 if urllib.request.urlopen('http://localhost:9100/healthz', timeout=4).status == 200 else 1)"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 30s
+
+  # ── Portfolio brokerage sync worker ─────────────────────────────────────────
+  portfolio-brokerage-sync:
+    init: true
+    image: worldview-portfolio:latest
+    profiles: [infra, all]
+    depends_on:
+      portfolio-migrate:
+        condition: service_completed_successfully
+    env_file:
+      - ../../services/portfolio/configs/docker.env
+    environment:
+      - SNAPTRADE_CLIENT_ID=${SNAPTRADE_CLIENT_ID:-}
+      - SNAPTRADE_CONSUMER_KEY=${SNAPTRADE_CONSUMER_KEY:-}
+      - SNAPTRADE_REDIRECT_URI=${SNAPTRADE_REDIRECT_URI:-http://localhost:3001/portfolio/brokerage/callback}
+      - SNAPTRADE_SECRET_ENCRYPTION_KEY=${SNAPTRADE_SECRET_ENCRYPTION_KEY:-}
+      - PORTFOLIO_MARKET_DATA_SERVICE_URL=${PORTFOLIO_MARKET_DATA_SERVICE_URL:-http://market-data:8003}
+    command: ["python", "-m", "portfolio.workers.brokerage_sync_worker"]
+    expose: ["9100"]
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request,sys; sys.exit(0 if urllib.request.urlopen('http://localhost:9100/healthz', timeout=4).status == 200 else 1)"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 30s
+
+  # ── Market ingestion migrations (one-shot) ──────────────────────────────────
+  market-ingestion-migrate:
+    init: true
+    image: worldview-market-ingestion:latest
+    profiles: [infra, all]
+    depends_on:
+      postgres:
+        condition: service_healthy
+    env_file:
+      - ../../services/market-ingestion/configs/docker.env
+    command: ["alembic", "-c", "alembic.ini", "upgrade", "head"]
+    restart: "on-failure:5"
+
+  # ── Market ingestion service ─────────────────────────────────────────────────
+  market-ingestion:
+    init: true
+    build:
+      context: ../..
+      dockerfile: services/market-ingestion/Dockerfile
+    image: worldview-market-ingestion:latest
+    profiles: [infra, all]
+    depends_on:
+      market-ingestion-migrate:
+        condition: service_completed_successfully
+      kafka:
+        condition: service_healthy
+      schema-registry:
+        condition: service_healthy
+      minio:
+        condition: service_healthy
+      valkey:
+        condition: service_healthy
+      kafka-init:
+        condition: service_completed_successfully
+      api-gateway:
+        condition: service_healthy
+    ports:
+      - "8002:8002"
+    env_file:
+      - ../../services/market-ingestion/configs/docker.env
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:8002/healthz')"]
+      interval: 30s
+      timeout: 5s
+      start_period: 15s
+      retries: 3
+    restart: unless-stopped
+
+  # ── Market ingestion scheduler ───────────────────────────────────────────────
+  market-ingestion-scheduler:
+    init: true
+    image: worldview-market-ingestion:latest
+    profiles: [infra, all]
+    depends_on:
+      market-ingestion:
+        condition: service_started
+    env_file:
+      - ../../services/market-ingestion/configs/docker.env
+    command: ["python", "-m", "market_ingestion.infrastructure.scheduler.scheduler_main"]
+    expose: ["9100"]
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request,sys; sys.exit(0 if urllib.request.urlopen('http://localhost:9100/healthz', timeout=4).status == 200 else 1)"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 30s
+
+  # ── Market ingestion worker ──────────────────────────────────────────────────
+  market-ingestion-worker:
+    init: true
+    image: worldview-market-ingestion:latest
+    profiles: [infra, all]
+    depends_on:
+      market-ingestion:
+        condition: service_started
+      minio:
+        condition: service_healthy
+    env_file:
+      - ../../services/market-ingestion/configs/docker.env
+    command: ["python", "-m", "market_ingestion.infrastructure.workers.worker_main"]
+    expose: ["9100"]
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request,sys; sys.exit(0 if urllib.request.urlopen('http://localhost:9100/healthz', timeout=4).status == 200 else 1)"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 30s
+
+  # ── Market ingestion outbox dispatcher ───────────────────────────────────────
+  market-ingestion-dispatcher:
+    init: true
+    image: worldview-market-ingestion:latest
+    profiles: [infra, all]
+    depends_on:
+      market-ingestion:
+        condition: service_started
+      kafka:
+        condition: service_healthy
+      schema-registry-init:
+        condition: service_completed_successfully
+      kafka-init:
+        condition: service_completed_successfully
+    env_file:
+      - ../../services/market-ingestion/configs/docker.env
+    command: ["python", "-m", "market_ingestion.infrastructure.messaging.outbox.dispatcher_main"]
+    expose: ["9100"]
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request,sys; sys.exit(0 if urllib.request.urlopen('http://localhost:9100/healthz', timeout=4).status == 200 else 1)"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 30s
+
+  prometheus:
+    init: true
+    image: prom/prometheus:v3.2.1
+    profiles: [monitoring, infra, all]
+    restart: unless-stopped  # single-instance metrics store; auto-recover on crash
+    ports:
+      - "9090:9090"
+    volumes:
+      - ../prometheus/prometheus.yml:/etc/prometheus/prometheus.yml:ro
+      - ../prometheus/rules:/etc/prometheus/rules:ro
+      - prometheus_data:/prometheus
+    healthcheck:
+      test: ["CMD", "wget", "--spider", "-q", "http://localhost:9090/-/healthy"]
+      interval: 15s
+      timeout: 5s
+      retries: 3
+      start_period: 10s
+
+  tempo:
+    init: true
+    image: grafana/tempo:2.7.2
+    profiles: [monitoring, infra, all]
+    restart: unless-stopped  # single-instance trace store; auto-recover on crash
+    command: ["-config.file=/etc/tempo.yml"]
+    ports:
+      - "3200:3200"
+      - "4317:4317"
+      - "4318:4318"
+    volumes:
+      - ../tempo/tempo.yml:/etc/tempo.yml:ro
+      - tempo_data:/var/tempo
+    healthcheck:
+      test: ["CMD", "wget", "--spider", "-q", "http://localhost:3200/ready"]
+      interval: 15s
+      timeout: 5s
+      retries: 3
+      start_period: 10s
+
+  loki:
+    init: true
+    image: grafana/loki:3.5.0
+    profiles: [monitoring, infra, all]
+    restart: unless-stopped  # single-instance log store; auto-recover on crash
+    command: ["-config.file=/etc/loki/local-config.yml"]
+    ports:
+      - "3100:3100"
+    volumes:
+      - ../loki/loki-config.yml:/etc/loki/local-config.yml:ro
+      - loki_data:/loki
+    healthcheck:
+      test: ["CMD", "wget", "--spider", "-q", "http://localhost:3100/ready"]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+      start_period: 15s
+
+  grafana:
+    init: true
+    image: grafana/grafana:11.6.0
+    profiles: [monitoring, infra, all]
+    restart: unless-stopped  # single-instance dashboards; auto-recover on crash
+    ports:
+      - "3000:3000"
+    environment:
+      GF_SECURITY_ADMIN_USER: ${GRAFANA_ADMIN_USER:-admin}
+      # WHY env var with fallback: allows overriding in production without
+      # committing plaintext credentials. Change GRAFANA_ADMIN_PASSWORD
+      # in your .env file before any internet-exposed deployment.
+      GF_SECURITY_ADMIN_PASSWORD: ${GRAFANA_ADMIN_PASSWORD:-admin}
+      # WHY anonymous disabled: anonymous Admin access allows any network-reachable
+      # user to see all metrics and dashboards without authenticating.
+      # Use the admin account for local dev access.
+      GF_AUTH_ANONYMOUS_ENABLED: "false"
+    volumes:
+      - ../grafana/provisioning:/etc/grafana/provisioning:ro
+      - ../grafana/dashboards:/var/lib/grafana/dashboards:ro
+      - grafana_data:/var/lib/grafana
+    depends_on:
+      prometheus:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "wget", "--spider", "-q", "http://localhost:3000/api/health"]
+      interval: 15s
+      timeout: 5s
+      retries: 3
+      start_period: 15s
+
+  alloy:
+    init: true
+    image: grafana/alloy:v1.8.3
+    profiles: [monitoring, infra, all]
+    restart: unless-stopped  # telemetry collector; auto-recover on crash
+    command:
+      - run
+      - /etc/alloy/config.alloy
+      - --storage.path=/var/lib/alloy/data
+      - --server.http.listen-addr=0.0.0.0:12345
+      - --stability.level=generally-available
+    ports:
+      - "12345:12345"
+      - "4317"
+      - "4318"
+    volumes:
+      - ../alloy/config.alloy:/etc/alloy/config.alloy:ro
+      - /var/run/docker.sock:/var/run/docker.sock:ro
+      - alloy_data:/var/lib/alloy/data
+    depends_on:
+      loki:
+        condition: service_healthy
+      tempo:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD-SHELL", "test -f /proc/1/exe"]
+      interval: 15s
+      timeout: 5s
+      retries: 3
+      start_period: 10s
+
+  alertmanager:
+    init: true
+    image: prom/alertmanager:v0.27.0
+    profiles: [monitoring, infra, all]
+    # Restart the alert router — if it stays down, incident alerts (e.g. the very
+    # freshness/OOM alerts that would surface an outage) are silently lost.
+    restart: unless-stopped
+    ports:
+      - "9093:9093"
+    volumes:
+      - ../alertmanager/alertmanager.yml:/etc/alertmanager/alertmanager.yml:ro
+      - alertmanager_data:/alertmanager
+    depends_on:
+      prometheus:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "wget", "--spider", "-q", "http://localhost:9093/-/healthy"]
+      interval: 15s
+      timeout: 5s
+      retries: 3
+      start_period: 10s
+
+  # ── Infrastructure exporters (monitoring profile) ───────────────────────────
+  # WHY: Prometheus cannot scrape Postgres or Valkey natively — they don't expose
+  # a /metrics endpoint.  These exporters act as translators: postgres_exporter
+  # converts pg_stat_* views into Prometheus metrics (used by ValkeyDown alert and
+  # DB connection pool dashboards); redis_exporter does the same for Valkey/Redis.
+  # Both are in the monitoring profile so they only start when observability is
+  # requested (same as Prometheus/Grafana).
+
+  postgres_exporter:
+    init: true
+    image: quay.io/prometheuscommunity/postgres-exporter:v0.15.0
+    profiles: [monitoring, infra, all]
+    restart: unless-stopped  # metrics exporter; auto-recover on crash
+    environment:
+      # WHY env var expansion: credentials must not be hardcoded; docker.env sets
+      # POSTGRES_USER/POSTGRES_PASSWORD at runtime.  Defaults match the dev values
+      # in postgres init so `--profile monitoring` works out-of-the-box.
+      # BP-452 fix: worldview_db does not exist; connect to the built-in postgres
+      # superuser DB instead. Instance-wide stats (pg_stat_activity, pg_stat_database,
+      # pg_stat_bgwriter, etc.) are always visible regardless of which DB is used.
+      DATA_SOURCE_NAME: "postgresql://${POSTGRES_USER:-postgres}:${POSTGRES_PASSWORD:-postgres}@postgres:5432/postgres?sslmode=disable"
+    ports:
+      - "127.0.0.1:9187:9187"
+    depends_on:
+      postgres:
+        condition: service_healthy
+
+  redis_exporter:
+    init: true
+    image: oliver006/redis_exporter:v1.62.0
+    profiles: [monitoring, infra, all]
+    restart: unless-stopped  # metrics exporter; auto-recover on crash
+    environment:
+      # WHY redis_exporter not valkey_exporter: oliver006/redis_exporter is fully
+      # compatible with Valkey (fork of Redis 7.2) — the Redis protocol is identical.
+      REDIS_ADDR: "redis://valkey:6379"
+    ports:
+      - "127.0.0.1:9121:9121"
+
+  # ── Content Ingestion (S4) — 4 processes, same image ──────────────────────
+  # Migrations (one-shot)
+  content-ingestion-migrate:
+    init: true
+    image: worldview-content-ingestion:latest
+    profiles: [infra, all]
+    depends_on:
+      postgres:
+        condition: service_healthy
+    env_file:
+      - ../../services/content-ingestion/configs/docker.env
+    command: ["alembic", "upgrade", "head"]
+    restart: "on-failure:5"
+
+  # API server
+  content-ingestion:
+    init: true
+    build:
+      context: ../..
+      dockerfile: services/content-ingestion/Dockerfile
+    image: worldview-content-ingestion:latest
+    profiles: [infra, all]
+    command: ["uvicorn", "content_ingestion.app:create_app", "--factory", "--host", "0.0.0.0", "--port", "8000"]
+    ports:
+      - "8004:8000"
+    env_file:
+      - ../../services/content-ingestion/configs/docker.env
+    depends_on:
+      content-ingestion-migrate:
+        condition: service_completed_successfully
+      kafka:
+        condition: service_healthy
+      minio:
+        condition: service_healthy
+      valkey:
+        condition: service_healthy
+      # BP-164: InternalJWTMiddleware fetches JWKS from api-gateway at startup.
+      # If api-gateway is not yet healthy the fetch fails permanently (no re-try
+      # for 1 hour).  Waiting for service_healthy guarantees the JWKS endpoint
+      # is live before this service attempts to contact it.
+      api-gateway:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:8000/healthz')"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 30s
+    restart: unless-stopped
+
+  # Scheduler process — evaluates sources and creates tasks
+  content-ingestion-scheduler:
+    init: true
+    image: worldview-content-ingestion:latest
+    profiles: [infra, all]
+    command: ["python", "-m", "content_ingestion.infrastructure.scheduler.scheduler_main"]
+    expose: ["9100"]
+    env_file:
+      - ../../services/content-ingestion/configs/docker.env
+    depends_on:
+      content-ingestion:
+        condition: service_started
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request,sys; sys.exit(0 if urllib.request.urlopen('http://localhost:9100/healthz', timeout=4).status == 200 else 1)"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 30s
+
+  # Worker process — claims and executes ingestion tasks
+  content-ingestion-worker:
+    init: true
+    image: worldview-content-ingestion:latest
+    profiles: [infra, all]
+    command: ["python", "-m", "content_ingestion.infrastructure.workers.worker_main"]
+    env_file:
+      - ../../services/content-ingestion/configs/docker.env
+    depends_on:
+      content-ingestion:
+        condition: service_started
+      minio:
+        condition: service_healthy
+    restart: unless-stopped
+    # PLAN-0028 worker-metrics phase 1: expose the /metrics + /healthz
+    # endpoint so Prometheus (and any in-network healthcheck) can scrape
+    # this background worker.  ``expose`` keeps the port unreachable from
+    # the host while making it routable inside the compose network.
+    expose:
+      - "9100"
+    # Scale: docker compose up --scale content-ingestion-worker=3
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request,sys; sys.exit(0 if urllib.request.urlopen('http://localhost:9100/healthz', timeout=4).status == 200 else 1)"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 30s
+
+  # Outbox dispatcher — publishes events from outbox to Kafka
+  content-ingestion-dispatcher:
+    init: true
+    image: worldview-content-ingestion:latest
+    profiles: [infra, all]
+    command: ["python", "-m", "content_ingestion.infrastructure.messaging.outbox.dispatcher_main"]
+    expose: ["9100"]
+    env_file:
+      - ../../services/content-ingestion/configs/docker.env
+    depends_on:
+      content-ingestion-migrate:
+        condition: service_completed_successfully
+      kafka:
+        condition: service_healthy
+      schema-registry-init:
+        condition: service_completed_successfully
+      kafka-init:
+        condition: service_completed_successfully
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request,sys; sys.exit(0 if urllib.request.urlopen('http://localhost:9100/healthz', timeout=4).status == 200 else 1)"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 30s
+
+  # ── Market Data (S3) — migrate + API + dispatcher + 3 consumers ─────────────
+  # TimescaleDB for OHLCV hypertables. The "postgres" service also serves as
+  # "timescaledb" via its network alias (both names resolve to the same container).
+  market-data-migrate:
+    init: true
+    image: worldview-market-data:latest
+    profiles: [infra, all]
+    depends_on:
+      postgres:
+        condition: service_healthy
+    env_file:
+      - ../../services/market-data/configs/docker.env
+    command: ["alembic", "upgrade", "head"]
+    restart: "on-failure:5"
+
+  market-data:
+    init: true
+    build:
+      context: ../..
+      dockerfile: services/market-data/Dockerfile
+    image: worldview-market-data:latest
+    profiles: [infra, all]
+    depends_on:
+      market-data-migrate:
+        condition: service_completed_successfully
+      minio-init:
+        condition: service_completed_successfully
+      valkey:
+        condition: service_healthy
+      schema-registry:
+        condition: service_healthy
+      kafka-init:
+        condition: service_completed_successfully
+      api-gateway:
+        condition: service_healthy
+    ports:
+      - "8003:8003"
+    env_file:
+      - ../../services/market-data/configs/docker.env
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:8003/healthz')"]
+      interval: 30s
+      timeout: 5s
+      start_period: 20s
+      retries: 3
+    restart: unless-stopped
+
+  market-data-dispatcher:
+    init: true
+    image: worldview-market-data:latest
+    profiles: [infra, all]
+    depends_on:
+      market-data-migrate:
+        condition: service_completed_successfully
+      schema-registry-init:
+        condition: service_completed_successfully
+      kafka-init:
+        condition: service_completed_successfully
+    env_file:
+      - ../../services/market-data/configs/docker.env
+    command: ["python", "-m", "market_data.infrastructure.messaging.outbox.dispatcher_main"]
+    expose: ["9100"]
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request,sys; sys.exit(0 if urllib.request.urlopen('http://localhost:9100/healthz', timeout=4).status == 200 else 1)"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 30s
+
+  market-data-ohlcv-consumer:
+    init: true
+    image: worldview-market-data:latest
+    profiles: [infra, all]
+    depends_on:
+      market-data-migrate:
+        condition: service_completed_successfully
+      schema-registry-init:
+        condition: service_completed_successfully
+      kafka-init:
+        condition: service_completed_successfully
+    env_file:
+      - ../../services/market-data/configs/docker.env
+    command: ["python", "-m", "market_data.infrastructure.messaging.consumers.ohlcv_consumer_main"]
+    expose: ["9100"]
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request,sys; sys.exit(0 if urllib.request.urlopen('http://localhost:9100/healthz', timeout=4).status == 200 else 1)"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 30s
+
+  market-data-quotes-consumer:
+    init: true
+    image: worldview-market-data:latest
+    profiles: [infra, all]
+    depends_on:
+      market-data-migrate:
+        condition: service_completed_successfully
+      schema-registry-init:
+        condition: service_completed_successfully
+      kafka-init:
+        condition: service_completed_successfully
+    env_file:
+      - ../../services/market-data/configs/docker.env
+    command: ["python", "-m", "market_data.infrastructure.messaging.consumers.quotes_consumer_main"]
+    expose: ["9100"]
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request,sys; sys.exit(0 if urllib.request.urlopen('http://localhost:9100/healthz', timeout=4).status == 200 else 1)"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 30s
+
+  market-data-fundamentals-consumer:
+    init: true
+    image: worldview-market-data:latest
+    profiles: [infra, all]
+    depends_on:
+      market-data-migrate:
+        condition: service_completed_successfully
+      schema-registry-init:
+        condition: service_completed_successfully
+      kafka-init:
+        condition: service_completed_successfully
+    env_file:
+      - ../../services/market-data/configs/docker.env
+    command: ["python", "-m", "market_data.infrastructure.messaging.consumers.fundamentals_consumer_main"]
+    expose: ["9100"]
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request,sys; sys.exit(0 if urllib.request.urlopen('http://localhost:9100/healthz', timeout=4).status == 200 else 1)"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 30s
+
+  # 2026-06-11 (backend-gaps wave 3): the insider-transactions consumer existed
+  # in code since PLAN-0089 Wave L-4b (insider_transactions_consumer_main) but
+  # was NEVER deployed — only the S7 knowledge-graph twin was. Result: the S3
+  # ``insider_transactions`` table stayed empty, the 6-hourly rollup had no
+  # input, and the screener's ``insider_net_buy_90d`` column was NULL for all
+  # instruments despite being filterable. Mirrors the fundamentals-consumer
+  # definition exactly (same image, env, healthcheck).
+  market-data-insider-transactions-consumer:
+    init: true
+    image: worldview-market-data:latest
+    profiles: [infra, all]
+    depends_on:
+      market-data-migrate:
+        condition: service_completed_successfully
+      schema-registry-init:
+        condition: service_completed_successfully
+      kafka-init:
+        condition: service_completed_successfully
+    env_file:
+      - ../../services/market-data/configs/docker.env
+    command: ["python", "-m", "market_data.infrastructure.messaging.consumers.insider_transactions_consumer_main"]
+    expose: ["9100"]
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request,sys; sys.exit(0 if urllib.request.urlopen('http://localhost:9100/healthz', timeout=4).status == 200 else 1)"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 30s
+
+  # fix/data-coverage-warns: the earnings-calendar consumer materialises the
+  # global EODHD /calendar/earnings feed into the ``earnings_calendar`` table
+  # (0 rows on prod until now — its producer side was already live). Mirrors the
+  # insider-transactions consumer definition exactly (same image, env, healthcheck).
+  market-data-earnings-calendar-consumer:
+    init: true
+    image: worldview-market-data:latest
+    profiles: [infra, all]
+    depends_on:
+      market-data-migrate:
+        condition: service_completed_successfully
+      schema-registry-init:
+        condition: service_completed_successfully
+      kafka-init:
+        condition: service_completed_successfully
+    env_file:
+      - ../../services/market-data/configs/docker.env
+    command: ["python", "-m", "market_data.infrastructure.messaging.consumers.earnings_calendar_consumer_main"]
+    expose: ["9100"]
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request,sys; sys.exit(0 if urllib.request.urlopen('http://localhost:9100/healthz', timeout=4).status == 200 else 1)"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 30s
+
+  market-data-prediction-market-consumer:
+    init: true
+    image: worldview-market-data:latest
+    profiles: [infra, all]
+    depends_on:
+      market-data-migrate:
+        condition: service_completed_successfully
+      schema-registry-init:
+        condition: service_completed_successfully
+      kafka-init:
+        condition: service_completed_successfully
+    env_file:
+      - ../../services/market-data/configs/docker.env
+    command: ["python", "-m", "market_data.infrastructure.messaging.consumers.prediction_market_consumer_main"]
+    expose: ["9100"]
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request,sys; sys.exit(0 if urllib.request.urlopen('http://localhost:9100/healthz', timeout=4).status == 200 else 1)"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 30s
+
+  # ── PLAN-0056 Wave A3: prediction deeper-stream consumers (history/event/trade/oi) ──
+  market-data-prediction-history-consumer:
+    init: true
+    image: worldview-market-data:latest
+    profiles: [infra, all]
+    depends_on:
+      market-data-migrate:
+        condition: service_completed_successfully
+      schema-registry-init:
+        condition: service_completed_successfully
+      kafka-init:
+        condition: service_completed_successfully
+    env_file:
+      - ../../services/market-data/configs/docker.env
+    command: ["python", "-m", "market_data.infrastructure.messaging.consumers.prediction_history_consumer_main"]
+    expose: ["9100"]
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request,sys; sys.exit(0 if urllib.request.urlopen('http://localhost:9100/healthz', timeout=4).status == 200 else 1)"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 30s
+
+  market-data-prediction-event-consumer:
+    init: true
+    image: worldview-market-data:latest
+    profiles: [infra, all]
+    depends_on:
+      market-data-migrate:
+        condition: service_completed_successfully
+      schema-registry-init:
+        condition: service_completed_successfully
+      kafka-init:
+        condition: service_completed_successfully
+    env_file:
+      - ../../services/market-data/configs/docker.env
+    command: ["python", "-m", "market_data.infrastructure.messaging.consumers.prediction_event_consumer_main"]
+    expose: ["9100"]
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request,sys; sys.exit(0 if urllib.request.urlopen('http://localhost:9100/healthz', timeout=4).status == 200 else 1)"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 30s
+
+  market-data-prediction-trade-consumer:
+    init: true
+    image: worldview-market-data:latest
+    profiles: [infra, all]
+    depends_on:
+      market-data-migrate:
+        condition: service_completed_successfully
+      schema-registry-init:
+        condition: service_completed_successfully
+      kafka-init:
+        condition: service_completed_successfully
+    env_file:
+      - ../../services/market-data/configs/docker.env
+    command: ["python", "-m", "market_data.infrastructure.messaging.consumers.prediction_trade_consumer_main"]
+    expose: ["9100"]
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request,sys; sys.exit(0 if urllib.request.urlopen('http://localhost:9100/healthz', timeout=4).status == 200 else 1)"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 30s
+
+  market-data-prediction-oi-consumer:
+    init: true
+    image: worldview-market-data:latest
+    profiles: [infra, all]
+    depends_on:
+      market-data-migrate:
+        condition: service_completed_successfully
+      schema-registry-init:
+        condition: service_completed_successfully
+      kafka-init:
+        condition: service_completed_successfully
+    env_file:
+      - ../../services/market-data/configs/docker.env
+    command: ["python", "-m", "market_data.infrastructure.messaging.consumers.prediction_oi_consumer_main"]
+    expose: ["9100"]
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request,sys; sys.exit(0 if urllib.request.urlopen('http://localhost:9100/healthz', timeout=4).status == 200 else 1)"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 30s
+
+  market-data-intraday-resampling-consumer:
+    init: true
+    image: worldview-market-data:latest
+    profiles: [infra, all]
+    depends_on:
+      market-data-migrate:
+        condition: service_completed_successfully
+      schema-registry-init:
+        condition: service_completed_successfully
+      kafka-init:
+        condition: service_completed_successfully
+    env_file:
+      - ../../services/market-data/configs/docker.env
+    command: ["python", "-m", "market_data.infrastructure.messaging.consumers.intraday_resampling_consumer_main"]
+    expose: ["9100"]
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request,sys; sys.exit(0 if urllib.request.urlopen('http://localhost:9100/healthz', timeout=4).status == 200 else 1)"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 30s
+
+  # PLAN-0056 Wave D1: periodic worker detecting material implied-probability
+  # moves on open prediction markets → emits market.prediction.move.v1 via the
+  # outbox (dispatched by market-data-dispatcher, consumed by S7 in Wave D2).
+  market-data-prediction-move-detector:
+    init: true
+    image: worldview-market-data:latest
+    profiles: [infra, all]
+    depends_on:
+      market-data-migrate:
+        condition: service_completed_successfully
+      schema-registry-init:
+        condition: service_completed_successfully
+      kafka-init:
+        condition: service_completed_successfully
+    env_file:
+      - ../../services/market-data/configs/docker.env
+    command: ["python", "-m", "market_data.infrastructure.workers.prediction_move_detector_main"]
+    expose: ["9100"]
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request,sys; sys.exit(0 if urllib.request.urlopen('http://localhost:9100/healthz', timeout=4).status == 200 else 1)"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 30s
+
+  # ── Content Store (S5) — migrate + API + dispatcher + consumer ──────────────
+  content-store-migrate:
+    init: true
+    image: worldview-content-store:latest
+    profiles: [infra, all]
+    depends_on:
+      postgres:
+        condition: service_healthy
+    env_file:
+      - ../../services/content-store/configs/docker.env
+    command: ["alembic", "upgrade", "head"]
+    restart: "on-failure:5"
+
+  content-store:
+    init: true
+    build:
+      context: ../..
+      dockerfile: services/content-store/Dockerfile
+    image: worldview-content-store:latest
+    profiles: [infra, all]
+    depends_on:
+      content-store-migrate:
+        condition: service_completed_successfully
+      kafka-init:
+        condition: service_completed_successfully
+      schema-registry-init:
+        condition: service_completed_successfully
+      minio-init:
+        condition: service_completed_successfully
+      valkey:
+        condition: service_healthy
+      api-gateway:
+        condition: service_healthy
+    ports:
+      - "8005:8005"
+    env_file:
+      - ../../services/content-store/configs/docker.env
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:8005/readyz')"]
+      interval: 30s
+      timeout: 5s
+      start_period: 30s
+      retries: 3
+    restart: unless-stopped
+
+  content-store-dispatcher:
+    init: true
+    image: worldview-content-store:latest
+    profiles: [infra, all]
+    depends_on:
+      content-store-migrate:
+        condition: service_completed_successfully
+      kafka-init:
+        condition: service_completed_successfully
+      schema-registry-init:
+        condition: service_completed_successfully
+    env_file:
+      - ../../services/content-store/configs/docker.env
+    command: ["python", "-m", "content_store.infrastructure.messaging.outbox.dispatcher_main"]
+    expose: ["9100"]
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request,sys; sys.exit(0 if urllib.request.urlopen('http://localhost:9100/healthz', timeout=4).status == 200 else 1)"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 30s
+
+  content-store-consumer:
+    init: true
+    image: worldview-content-store:latest
+    profiles: [infra, all]
+    depends_on:
+      content-store-migrate:
+        condition: service_completed_successfully
+      kafka-init:
+        condition: service_completed_successfully
+      schema-registry-init:
+        condition: service_completed_successfully
+      minio-init:
+        condition: service_completed_successfully
+      valkey:
+        condition: service_healthy
+    env_file:
+      - ../../services/content-store/configs/docker.env
+    command: ["python", "-m", "content_store.infrastructure.messaging.consumers.article_consumer_main"]
+    expose: ["9100"]
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request,sys; sys.exit(0 if urllib.request.urlopen('http://localhost:9100/healthz', timeout=4).status == 200 else 1)"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 30s
+
+  # H-5 Stage C streaming near-duplicate cluster writer (PLAN-0088).
+  # Reads content.article.stored.v1 (S5 outbox output) and writes
+  # near-duplicate pairs (Jaccard ≥ 0.65) into duplicate_clusters.
+  # Separate consumer group from content-store-consumer so it maintains
+  # its own independent offset on the stored.v1 topic.
+  content-store-dedup-consumer:
+    init: true
+    image: worldview-content-store:latest
+    profiles: [infra, all]
+    depends_on:
+      content-store-migrate:
+        condition: service_completed_successfully
+      kafka-init:
+        condition: service_completed_successfully
+      schema-registry-init:
+        condition: service_completed_successfully
+    env_file:
+      - ../../services/content-store/configs/docker.env
+    command: ["python", "-m", "content_store.infrastructure.messaging.consumers.stored_article_dedup_consumer_main"]
+    expose: ["9100"]
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request,sys; sys.exit(0 if urllib.request.urlopen('http://localhost:9100/healthz', timeout=4).status == 200 else 1)"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 30s
+
+  # ── Ollama — LLM inference (embeddings + Qwen2.5 extraction) ─────────────────
+  # Serves:
+  #   - BGE-large-en-v1.5  (embedding model, Block 7)
+  #   - qwen3:0.6b         (intent classification, S8 rag-chat; replaces qwen2.5:3b)
+  #   - qwen2.5:7b-instruct (extraction model, Block 10)
+  #
+  # GPU notes:
+  #   Ollama can use a GPU when the Docker host has NVIDIA drivers + nvidia-docker2.
+  #   Uncomment the `deploy.resources` block below to enable GPU passthrough.
+  #   Without GPU, qwen3:0.6b runs on CPU in <1s per classify call (very fast at 522 MB).
+  #   BGE-large embeddings are fast enough on CPU (~0.1 s/section).
+  #
+  # Model pre-loading:
+  #   The `ollama-init` service below pulls all required models automatically after
+  #   Ollama is healthy. No manual `docker exec ollama ollama pull ...` needed.
+  #   Models are cached in the ollama_data volume and persist across container restarts.
+  ollama:
+    init: true
+    restart: unless-stopped
+    image: ollama/ollama:0.6.7
+    profiles: [infra, all]
+    ports:
+      - "11434:11434"
+    volumes:
+      - ollama_data:/root/.ollama
+    healthcheck:
+      test: ["CMD-SHELL", "ollama list >/dev/null 2>&1 || exit 1"]
+      interval: 30s
+      timeout: 10s
+      retries: 5
+      start_period: 30s
+    # ── Memory/CPU cap (D1 prevention — PLAN-0113 W1 caps, finally applied) ────
+    # Ollama can balloon: idle RSS is tiny but loaded models (qwen3:0.6b +
+    # bge-large ≈ 1.7G resident, qwen2.5:7b adds 4G for the DEEP tier) plus the
+    # KV cache grow fast. Cap it so CPU inference cannot pin the host or push the
+    # VM into the reclaim/OOM that killed MinIO (F-001).
+    deploy:
+      resources:
+        limits:
+          cpus: "4.0"
+          memory: 6G
+    # ── GPU passthrough (uncomment to enable NVIDIA GPU) ──────────────────────
+    # Requires: nvidia-docker2, NVIDIA drivers ≥ 525, and
+    #   DOCKER_DEFAULT_RUNTIME=nvidia in /etc/docker/daemon.json
+    # Merge the device reservation INTO the deploy.resources block above.
+    # deploy:
+    #   resources:
+    #     reservations:
+    #       devices:
+    #         - driver: nvidia
+    #           count: 1
+    #           capabilities: [gpu]
+
+  # ── Ollama model init — pre-pulls required models after Ollama is healthy ─────
+  # This init container runs once (restart: no) and pulls all models needed by the
+  # platform so `docker compose up` gives a fully operational Ollama with no manual
+  # intervention. Models are stored in the shared ollama_data volume and cached
+  # across restarts — subsequent `docker compose up` calls skip download.
+  #
+  # Models pulled:
+  #   - qwen3:0.6b      → S8 intent classification (522 MB, CPU-fast, Qwen3 gen)
+  #   - bge-large       → S7/S8 text embeddings (1.2 GB, BERT-based)
+  #
+  # qwen2.5:7b-instruct (DEEP extraction, Block 10) is NOT pulled here because it
+  # is only needed for the rare DEEP processing tier and its 4 GB size would slow
+  # first-boot significantly. Pull it manually if DEEP tier is required:
+  #   docker compose exec ollama ollama pull qwen2.5:7b-instruct
+  ollama-init:
+    init: true
+    image: ollama/ollama:0.6.7
+    profiles: [infra, all]
+    restart: "no"
+    depends_on:
+      ollama:
+        condition: service_healthy
+    entrypoint: >
+      /bin/sh -c "
+        ollama pull qwen3:0.6b &&
+        ollama pull bge-large
+      "
+    environment:
+      # Tell the Ollama CLI to talk to the ollama container (not localhost)
+      OLLAMA_HOST: "http://ollama:11434"
+    volumes:
+      # Share the same model cache so pulls persist for the main ollama container
+      - ollama_data:/root/.ollama
+
+  # ── GLiNER server — NER inference (Block 4) ───────────────────────────────────
+  # Runs GLiNER (DeBERTa-large) as a standalone HTTP service so NLP pipeline
+  # replicas share a single warm model instance.
+  #
+  # GPU notes:
+  #   GLiNER (DeBERTa-large, ~500MB) runs well on CPU (~0.5-3 s/batch of 20 sections).
+  #   GPU is optional but reduces latency to ~50 ms/batch.
+  #   Uncomment the `deploy.resources` block to enable GPU passthrough (same as above).
+  gliner-server:
+    init: true
+    build:
+      context: ../gliner
+      dockerfile: Dockerfile
+    profiles: [infra, all]
+    # ── Auto-restart (resilience gap fix — momentum-panel outage 2026-07-03) ───
+    # WHY: gliner-server previously had NO restart policy while every NLP consumer
+    # that DEPENDS on it uses `restart: unless-stopped`. On 2026-07-02 08:03 the
+    # container was OOM-killed (exit 137) and Docker never brought it back, so the
+    # hostname `gliner-server` fell out of Docker DNS. Every article since then
+    # failed NER with "[Errno -2] Name or service not known", was retried 5x and
+    # dead-lettered (462+ articles), so ZERO entity_mentions were written for ~33h.
+    # That silently emptied the dashboard NEWS MOMENTUM panel's default 24h window
+    # (the trending-entities aggregation needs resolved mentions). A restart policy
+    # turns a transient OOM into a self-healing blip instead of a multi-day outage,
+    # matching the consumer fleet. (Root cause of the OOM itself — the 8G cap under
+    # host memory pressure — is tracked separately; this is the resilience floor.)
+    restart: unless-stopped
+    ports:
+      - "8090:8080"
+    environment:
+      GLINER_MODEL_PATH: "urchade/gliner_large-v2.1"
+      HF_HUB_ENABLE_HF_TRANSFER: "0"  # disable hf_transfer native lib
+      HF_HUB_DISABLE_XET: "1"        # use standard HTTPS; xet throttles to ~63 KB/s on some hosts
+      # Server-side micro-batching (dual-trigger). The article-consumer fleet
+      # (3 replicas x 16 = ~48 concurrent single-text /ner calls) is coalesced
+      # into one batch_predict_entities forward pass per (labels, threshold)
+      # group. Throughput peaks at batch=16 (13.7x vs batch-1) and degrades
+      # beyond, so MAX_BATCH caps there. WAIT_MS bounds the fill window.
+      GLINER_MAX_BATCH: "16"
+      GLINER_BATCH_WAIT_MS: "25"
+      # CPU-bottleneck fix (2026-06-21 cpu-bottleneck investigation): PyTorch defaults
+      # to one OpenMP thread per HOST core (14 here) but the container is capped at 4
+      # CPUs (deploy.limits below) — 14 threads on a 4-core CFS quota thrash/throttle,
+      # so inference drew only ~12% CPU and a single article took >300s. Pin the thread
+      # pools to MATCH the CPU cap so the 4 cores are used efficiently (server.py also
+      # calls torch.set_num_threads). Align all the BLAS/OpenMP knobs.
+      OMP_NUM_THREADS: "4"
+      MKL_NUM_THREADS: "4"
+      OPENBLAS_NUM_THREADS: "4"
+      NUMEXPR_NUM_THREADS: "4"
+      TORCH_NUM_THREADS: "4"
+    volumes:
+      - gliner_model_cache:/home/appuser/.cache/huggingface  # persist model across restarts
+    healthcheck:
+      test: ["CMD-SHELL", "python -c \"import urllib.request; urllib.request.urlopen('http://localhost:8080/healthz')\""]
+      interval: 30s
+      timeout: 10s
+      retries: 5
+      start_period: 600s  # allow 10 min for first-boot model download on slow connections
+    # ── Memory/CPU cap (D1 prevention — PLAN-0113 W1 caps) ─────────────────────
+    # GLiNER (DeBERTa-large) holds the model + micro-batch forward-pass tensors.
+    # 2026-06-21: the 4G cap was the exit-137 OOM cause — live RSS sat at 3.99/4.0
+    # GiB (99.8%) and any batch's activation tensors tipped it over → kernel kill
+    # (38h outage). Raised to 8G so the ~2.6-4G model + batch tensors have real
+    # headroom. cpus stays 4 and is now matched by the pinned thread count above.
+    deploy:
+      resources:
+        limits:
+          cpus: "4.0"
+          memory: 8G
+    # ── GPU passthrough (uncomment to enable NVIDIA GPU) ──────────────────────
+    # Merge the device reservation INTO the deploy.resources block above.
+    # deploy:
+    #   resources:
+    #     reservations:
+    #       devices:
+    #         - driver: nvidia
+    #           count: 1
+    #           capabilities: [gpu]
+
+  # ── NLP Pipeline (S6) — migrate + API + dispatcher + 2 consumers ────────────
+  # S6 owns nlp_db DDL; intelligence_db DDL is owned by intelligence-migrations.
+  nlp-pipeline-migrate:
+    init: true
+    image: worldview-nlp-pipeline:latest
+    profiles: [infra, all]
+    depends_on:
+      # Workload split (2026-06-08): nlp_db now lives on postgres-intelligence.
+      postgres-intelligence:
+        condition: service_healthy
+    env_file:
+      - ../../services/nlp-pipeline/configs/docker.env
+    command: ["alembic", "upgrade", "head"]
+    restart: "on-failure:5"
+
+  nlp-pipeline:
+    init: true
+    build:
+      context: ../..
+      dockerfile: services/nlp-pipeline/Dockerfile
+    image: worldview-nlp-pipeline:latest
+    profiles: [infra, all]
+    depends_on:
+      nlp-pipeline-migrate:
+        condition: service_completed_successfully
+      intelligence-migrations:
+        condition: service_completed_successfully
+      kafka-init:
+        condition: service_completed_successfully
+      schema-registry-init:
+        condition: service_completed_successfully
+      minio-init:
+        condition: service_completed_successfully
+      valkey:
+        condition: service_healthy
+      api-gateway:
+        condition: service_healthy
+    ports:
+      - "8006:8006"
+    env_file:
+      - ../../services/nlp-pipeline/configs/docker.env
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:8006/readyz')"]
+      interval: 30s
+      timeout: 5s
+      start_period: 45s
+      retries: 3
+    restart: unless-stopped
+
+  nlp-pipeline-dispatcher:
+    init: true
+    image: worldview-nlp-pipeline:latest
+    profiles: [infra, all]
+    depends_on:
+      nlp-pipeline-migrate:
+        condition: service_completed_successfully
+      kafka-init:
+        condition: service_completed_successfully
+      schema-registry-init:
+        condition: service_completed_successfully
+    env_file:
+      - ../../services/nlp-pipeline/configs/docker.env
+    command: ["python", "-m", "nlp_pipeline.infrastructure.messaging.outbox.dispatcher_main"]
+    expose: ["9100"]
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request,sys; sys.exit(0 if urllib.request.urlopen('http://localhost:9100/healthz', timeout=4).status == 200 else 1)"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 30s
+
+  # ── Article-consumer fleet (PLAN-0113 Wave 3, AD-2 / KIP-345 static membership) ──
+  # The article topic has 3 dev partitions but a single serial consumer
+  # (~120 docs/h) cannot keep up with ingest (250-480 docs/h), so we run TWO
+  # members of the same consumer group. We model them as explicit *numbered*
+  # services (NOT `deploy.replicas: 2`) because each member needs a distinct,
+  # restart-stable `group.instance.id` (Kafka static membership): anonymous
+  # replicas share one rendered config and cannot carry distinct ids, and two
+  # members sharing one id triggers FencedInstanceIdException (a silent stall).
+  # The id is supplied via the NLP_PIPELINE_KAFKA_CONSUMER_INSTANCE_ID override
+  # on top of the shared env_file (whose default is empty).
+  nlp-pipeline-article-consumer-0:
+    init: true
+    image: worldview-nlp-pipeline:latest
+    profiles: [infra, all]
+    depends_on:
+      nlp-pipeline-migrate:
+        condition: service_completed_successfully
+      intelligence-migrations:
+        condition: service_completed_successfully
+      kafka-init:
+        condition: service_completed_successfully
+      schema-registry-init:
+        condition: service_completed_successfully
+      minio-init:
+        condition: service_completed_successfully
+      valkey:
+        condition: service_healthy
+      ollama:
+        condition: service_healthy
+      gliner-server:
+        condition: service_healthy
+    env_file:
+      - ../../services/nlp-pipeline/configs/docker.env
+    # Distinct static-membership id for member 0 (overrides the empty env_file default).
+    environment:
+      NLP_PIPELINE_KAFKA_CONSUMER_INSTANCE_ID: nlp-pipeline-article-consumer-0
+    command: ["python", "-m", "nlp_pipeline.infrastructure.messaging.consumers.article_consumer_main"]
+    expose: ["9100"]
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request,sys; sys.exit(0 if urllib.request.urlopen('http://localhost:9100/healthz', timeout=4).status == 200 else 1)"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 30s
+
+  nlp-pipeline-article-consumer-1:
+    init: true
+    image: worldview-nlp-pipeline:latest
+    profiles: [infra, all]
+    depends_on:
+      nlp-pipeline-migrate:
+        condition: service_completed_successfully
+      intelligence-migrations:
+        condition: service_completed_successfully
+      kafka-init:
+        condition: service_completed_successfully
+      schema-registry-init:
+        condition: service_completed_successfully
+      minio-init:
+        condition: service_completed_successfully
+      valkey:
+        condition: service_healthy
+      ollama:
+        condition: service_healthy
+      gliner-server:
+        condition: service_healthy
+    env_file:
+      - ../../services/nlp-pipeline/configs/docker.env
+    # Distinct static-membership id for member 1 (overrides the empty env_file default).
+    environment:
+      NLP_PIPELINE_KAFKA_CONSUMER_INSTANCE_ID: nlp-pipeline-article-consumer-1
+    command: ["python", "-m", "nlp_pipeline.infrastructure.messaging.consumers.article_consumer_main"]
+    expose: ["9100"]
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request,sys; sys.exit(0 if urllib.request.urlopen('http://localhost:9100/healthz', timeout=4).status == 200 else 1)"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 30s
+
+  nlp-pipeline-watchlist-consumer:
+    init: true
+    image: worldview-nlp-pipeline:latest
+    profiles: [infra, all]
+    depends_on:
+      kafka-init:
+        condition: service_completed_successfully
+      valkey:
+        condition: service_healthy
+    env_file:
+      - ../../services/nlp-pipeline/configs/docker.env
+    command: ["python", "-m", "nlp_pipeline.infrastructure.messaging.consumers.watchlist_consumer_main"]
+    expose: ["9100"]
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request,sys; sys.exit(0 if urllib.request.urlopen('http://localhost:9100/healthz', timeout=4).status == 200 else 1)"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 30s
+
+  nlp-pipeline-document-deletion-consumer:
+    init: true
+    image: worldview-nlp-pipeline:latest
+    profiles: [infra, all]
+    depends_on:
+      nlp-pipeline-migrate:
+        condition: service_completed_successfully
+      kafka-init:
+        condition: service_completed_successfully
+      valkey:
+        condition: service_healthy
+    env_file:
+      - ../../services/nlp-pipeline/configs/docker.env
+    command: ["python", "-m", "nlp_pipeline.infrastructure.messaging.consumers.document_deletion_consumer_main"]
+    expose: ["9100"]
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request,sys; sys.exit(0 if urllib.request.urlopen('http://localhost:9100/healthz', timeout=4).status == 200 else 1)"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 30s
+
+  # REQ-003 / TASK-W0-06: consumes entity.refresh.v1 events from S7's
+  # TriggerEntityRefreshUseCase and marks entity_embedding_state rows as
+  # due (next_refresh_at = now()). Without this container running, the
+  # manual /api/v1/entities/{entity_id}/refresh endpoint publishes to
+  # Kafka but is never consumed → silent no-op.
+  # NOTE: was accidentally dropped in the PLAN-0089 merge; restored here.
+  nlp-pipeline-entity-refresh-consumer:
+    init: true
+    image: worldview-nlp-pipeline:latest
+    profiles: [infra, all]
+    depends_on:
+      nlp-pipeline-migrate:
+        condition: service_completed_successfully
+      kafka-init:
+        condition: service_completed_successfully
+    env_file:
+      - ../../services/nlp-pipeline/configs/docker.env
+    command: ["python", "-m", "nlp_pipeline.infrastructure.messaging.consumers.entity_refresh_consumer_main"]
+    expose: ["9100"]
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request,sys; sys.exit(0 if urllib.request.urlopen('http://localhost:9100/healthz', timeout=4).status == 200 else 1)"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 30s
+
+  nlp-pipeline-price-impact-worker:
+    init: true
+    image: worldview-nlp-pipeline:latest
+    profiles: [infra, all]
+    depends_on:
+      nlp-pipeline-migrate:
+        condition: service_completed_successfully
+      kafka-init:
+        condition: service_completed_successfully
+    env_file:
+      - ../../services/nlp-pipeline/configs/docker.env
+    command: ["python", "-m", "nlp_pipeline.workers.price_impact_labelling_worker"]
+    expose: ["9100"]
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request,sys; sys.exit(0 if urllib.request.urlopen('http://localhost:9100/healthz', timeout=4).status == 200 else 1)"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 30s
+
+  nlp-pipeline-relevance-scoring:
+    init: true
+    image: worldview-nlp-pipeline:latest
+    profiles: [infra, all]
+    depends_on:
+      nlp-pipeline-migrate:
+        condition: service_completed_successfully
+      ollama:
+        condition: service_healthy
+    env_file:
+      - ../../services/nlp-pipeline/configs/docker.env
+    command: ["python", "-m", "nlp_pipeline.workers.article_relevance_scoring_worker"]
+    expose: ["9100"]
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request,sys; sys.exit(0 if urllib.request.urlopen('http://localhost:9100/healthz', timeout=4).status == 200 else 1)"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 30s
+
+  nlp-pipeline-unresolved-resolution-worker:
+    init: true
+    image: worldview-nlp-pipeline:latest
+    profiles: [infra, all]
+    depends_on:
+      nlp-pipeline-migrate:
+        condition: service_completed_successfully
+      intelligence-migrations:
+        condition: service_completed_successfully
+      kafka-init:
+        condition: service_completed_successfully
+    env_file:
+      - ../../services/nlp-pipeline/configs/docker.env
+    command: ["python", "-m", "nlp_pipeline.workers.unresolved_resolution_worker_main"]
+    expose: ["9100"]
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "python", "-c", "import sys; sys.exit(0)"]
+      interval: 15s
+      timeout: 3s
+      retries: 3
+      start_period: 10s
+
+  # PLAN-0057 Wave E-4 / F-MAJOR-05: drains the embedding_pending retry queue.
+  # The worker class existed since 2026-02 but no entry point ever ran it, so
+  # rows accumulated forever.  Standalone process per R22.
+  #
+  # Intentionally NO `ollama` dependency: deployments running with
+  # NLP_PIPELINE_EMBEDDING_PROVIDER=deepinfra (the dev/prod default) never
+  # touch Ollama, so coupling the retry queue to Ollama health would block
+  # drain whenever Ollama flakes — for no benefit.  The Ollama-fallback path
+  # gracefully degrades to "embedding_retry_failed" and re-tries with backoff.
+  nlp-pipeline-embedding-retry-worker:
+    init: true
+    image: worldview-nlp-pipeline:latest
+    profiles: [infra, all]
+    depends_on:
+      nlp-pipeline-migrate:
+        condition: service_completed_successfully
+    env_file:
+      - ../../services/nlp-pipeline/configs/docker.env
+    command: ["python", "-m", "nlp_pipeline.workers.embedding_retry_worker_main"]
+    expose: ["9100"]
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request,sys; sys.exit(0 if urllib.request.urlopen('http://localhost:9100/healthz', timeout=4).status == 200 else 1)"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 30s
+
+  # ── Knowledge Graph (S7) — API + dispatcher + scheduler + 4 consumers ───────
+  # S7 has no Alembic migrations — intelligence_db DDL is owned by intelligence-migrations.
+  knowledge-graph:
+    init: true
+    build:
+      context: ../..
+      dockerfile: services/knowledge-graph/Dockerfile
+    image: worldview-knowledge-graph:latest
+    profiles: [infra, all]
+    depends_on:
+      intelligence-migrations:
+        condition: service_completed_successfully
+      kafka-init:
+        condition: service_completed_successfully
+      schema-registry-init:
+        condition: service_completed_successfully
+      minio-init:
+        condition: service_completed_successfully
+      valkey:
+        condition: service_healthy
+      api-gateway:
+        condition: service_healthy
+    ports:
+      - "8007:8007"
+    env_file:
+      - ../../services/knowledge-graph/configs/docker.env
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:8007/readyz')"]
+      interval: 30s
+      timeout: 5s
+      start_period: 45s
+      retries: 3
+    restart: unless-stopped
+
+  knowledge-graph-dispatcher:
+    init: true
+    image: worldview-knowledge-graph:latest
+    profiles: [infra, all]
+    depends_on:
+      intelligence-migrations:
+        condition: service_completed_successfully
+      kafka-init:
+        condition: service_completed_successfully
+      schema-registry-init:
+        condition: service_completed_successfully
+    env_file:
+      - ../../services/knowledge-graph/configs/docker.env
+    command: ["python", "-m", "knowledge_graph.infrastructure.messaging.outbox.dispatcher_main"]
+    expose: ["9100"]
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request,sys; sys.exit(0 if urllib.request.urlopen('http://localhost:9100/healthz', timeout=4).status == 200 else 1)"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 30s
+
+  knowledge-graph-scheduler:
+    init: true
+    image: worldview-knowledge-graph:latest
+    profiles: [infra, all]
+    depends_on:
+      intelligence-migrations:
+        condition: service_completed_successfully
+      knowledge-graph:
+        condition: service_started
+    env_file:
+      - ../../services/knowledge-graph/configs/docker.env
+    command: ["python", "-m", "knowledge_graph.infrastructure.scheduler.scheduler_main"]
+    # QA fix 2026-06-22: the scheduler binds metrics+/healthz on 9108 (scheduler_main.py;
+    # Prometheus scrapes :9108) — the probe was hitting :9100 → false-unhealthy. 9108 is
+    # load-bearing (Prometheus), so fix the probe, don't move the bind.
+    expose: ["9108"]
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request,sys; sys.exit(0 if urllib.request.urlopen('http://localhost:9108/healthz', timeout=4).status == 200 else 1)"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 30s
+
+  knowledge-graph-enriched-consumer:
+    init: true
+    image: worldview-knowledge-graph:latest
+    profiles: [infra, all]
+    depends_on:
+      intelligence-migrations:
+        condition: service_completed_successfully
+      kafka-init:
+        condition: service_completed_successfully
+      schema-registry-init:
+        condition: service_completed_successfully
+      valkey:
+        condition: service_healthy
+    env_file:
+      - ../../services/knowledge-graph/configs/docker.env
+    command: ["python", "-m", "knowledge_graph.infrastructure.messaging.consumers.enriched_consumer_main"]
+    expose: ["9100"]
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request,sys; sys.exit(0 if urllib.request.urlopen('http://localhost:9100/healthz', timeout=4).status == 200 else 1)"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 30s
+
+  # PLAN-0061 Wave E / PLAN-0062 Wave C — hot-path provisional-entity enrichment.
+  # Reacts to entity.provisional.queued.v1 events emitted by S6
+  # UnresolvedResolutionWorker so newly-discovered provisional entities are
+  # enriched without waiting for the 5-min ProvisionalEnrichmentWorker sweep.
+  # DEF-037: container was missing from docker-compose.yml (present in test compose).
+  knowledge-graph-provisional-queued-consumer:
+    init: true
+    image: worldview-knowledge-graph:latest
+    profiles: [infra, all]
+    depends_on:
+      intelligence-migrations:
+        condition: service_completed_successfully
+      kafka-init:
+        condition: service_completed_successfully
+      schema-registry-init:
+        condition: service_completed_successfully
+      valkey:
+        condition: service_healthy
+    env_file:
+      - ../../services/knowledge-graph/configs/docker.env
+    command: ["python", "-m", "knowledge_graph.infrastructure.messaging.consumers.provisional_queued_consumer_main"]
+    expose: ["9100"]
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request,sys; sys.exit(0 if urllib.request.urlopen('http://localhost:9100/healthz', timeout=4).status == 200 else 1)"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 30s
+
+  knowledge-graph-entity-consumer:
+    init: true
+    image: worldview-knowledge-graph:latest
+    profiles: [infra, all]
+    depends_on:
+      intelligence-migrations:
+        condition: service_completed_successfully
+      kafka-init:
+        condition: service_completed_successfully
+      schema-registry-init:
+        condition: service_completed_successfully
+      valkey:
+        condition: service_healthy
+    env_file:
+      - ../../services/knowledge-graph/configs/docker.env
+    command: ["python", "-m", "knowledge_graph.infrastructure.messaging.consumers.entity_consumer_main"]
+    expose: ["9100"]
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request,sys; sys.exit(0 if urllib.request.urlopen('http://localhost:9100/healthz', timeout=4).status == 200 else 1)"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 30s
+
+  knowledge-graph-fundamentals-consumer:
+    init: true
+    image: worldview-knowledge-graph:latest
+    profiles: [infra, all]
+    depends_on:
+      intelligence-migrations:
+        condition: service_completed_successfully
+      kafka-init:
+        condition: service_completed_successfully
+      schema-registry-init:
+        condition: service_completed_successfully
+      valkey:
+        condition: service_healthy
+    env_file:
+      - ../../services/knowledge-graph/configs/docker.env
+    command: ["python", "-m", "knowledge_graph.infrastructure.messaging.consumers.fundamentals_consumer_main"]
+    expose: ["9100"]
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request,sys; sys.exit(0 if urllib.request.urlopen('http://localhost:9100/healthz', timeout=4).status == 200 else 1)"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 30s
+
+  knowledge-graph-instrument-consumer:
+    init: true
+    image: worldview-knowledge-graph:latest
+    profiles: [infra, all]
+    depends_on:
+      intelligence-migrations:
+        condition: service_completed_successfully
+      kafka-init:
+        condition: service_completed_successfully
+      schema-registry-init:
+        condition: service_completed_successfully
+      valkey:
+        condition: service_healthy
+    env_file:
+      - ../../services/knowledge-graph/configs/docker.env
+    command: ["python", "-m", "knowledge_graph.infrastructure.messaging.consumers.instrument_consumer_main"]
+    expose: ["9100"]
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request,sys; sys.exit(0 if urllib.request.urlopen('http://localhost:9100/healthz', timeout=4).status == 200 else 1)"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 30s
+
+  # PLAN-0057 Wave D-2: lightweight canonical seeder. Mirrors the
+  # ``knowledge-graph-instrument-consumer`` block above but consumes the new
+  # ``market.instrument.discovered.v1`` topic and runs a slimmer pipeline (no
+  # LLM client, no description embedding — just symbol-only canonical + 2
+  # aliases + 3 embedding-state placeholders). When fundamentals_consumer
+  # later emits ``market.instrument.created`` for the same instrument_id the
+  # existing instrument-consumer above does the rich enrichment.
+  # PLAN-0057 QA-iter1 F-DS-01: this block was missing from prod; without
+  # it no canonical is materialised when ohlcv/quotes arrive before
+  # fundamentals (the dominant production ordering).
+  knowledge-graph-instrument-discovered-consumer:
+    init: true
+    image: worldview-knowledge-graph:latest
+    profiles: [infra, all]
+    depends_on:
+      intelligence-migrations:
+        condition: service_completed_successfully
+      kafka-init:
+        condition: service_completed_successfully
+      schema-registry-init:
+        condition: service_completed_successfully
+      valkey:
+        condition: service_healthy
+    env_file:
+      - ../../services/knowledge-graph/configs/docker.env
+    command: ["python", "-m", "knowledge_graph.infrastructure.messaging.consumers.instrument_discovered_consumer_main"]
+    expose: ["9100"]
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request,sys; sys.exit(0 if urllib.request.urlopen('http://localhost:9100/healthz', timeout=4).status == 200 else 1)"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 30s
+
+  knowledge-graph-temporal-event-consumer:
+    init: true
+    image: worldview-knowledge-graph:latest
+    profiles: [infra, all]
+    depends_on:
+      intelligence-migrations:
+        condition: service_completed_successfully
+      kafka-init:
+        condition: service_completed_successfully
+      schema-registry-init:
+        condition: service_completed_successfully
+      valkey:
+        condition: service_healthy
+    env_file:
+      - ../../services/knowledge-graph/configs/docker.env
+    command: ["python", "-m", "knowledge_graph.infrastructure.messaging.consumers.temporal_event_consumer_main"]
+    expose: ["9100"]
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request,sys; sys.exit(0 if urllib.request.urlopen('http://localhost:9100/healthz', timeout=4).status == 200 else 1)"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 30s
+
+  knowledge-graph-economic-events-dataset-consumer:
+    init: true
+    image: worldview-knowledge-graph:latest
+    profiles: [infra, all]
+    depends_on:
+      intelligence-migrations:
+        condition: service_completed_successfully
+      kafka-init:
+        condition: service_completed_successfully
+      schema-registry-init:
+        condition: service_completed_successfully
+      valkey:
+        condition: service_healthy
+    env_file:
+      - ../../services/knowledge-graph/configs/docker.env
+    command: ["python", "-m", "knowledge_graph.infrastructure.messaging.consumers.economic_events_dataset_consumer_main"]
+    expose: ["9100"]
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request,sys; sys.exit(0 if urllib.request.urlopen('http://localhost:9100/healthz', timeout=4).status == 200 else 1)"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 30s
+
+  knowledge-graph-macro-indicator-dataset-consumer:
+    init: true
+    image: worldview-knowledge-graph:latest
+    profiles: [infra, all]
+    depends_on:
+      intelligence-migrations:
+        condition: service_completed_successfully
+      kafka-init:
+        condition: service_completed_successfully
+      schema-registry-init:
+        condition: service_completed_successfully
+      valkey:
+        condition: service_healthy
+    env_file:
+      - ../../services/knowledge-graph/configs/docker.env
+    command: ["python", "-m", "knowledge_graph.infrastructure.messaging.consumers.macro_indicator_dataset_consumer_main"]
+    expose: ["9100"]
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request,sys; sys.exit(0 if urllib.request.urlopen('http://localhost:9100/healthz', timeout=4).status == 200 else 1)"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 30s
+
+  knowledge-graph-insider-transactions-dataset-consumer:
+    init: true
+    image: worldview-knowledge-graph:latest
+    profiles: [infra, all]
+    depends_on:
+      intelligence-migrations:
+        condition: service_completed_successfully
+      kafka-init:
+        condition: service_completed_successfully
+      schema-registry-init:
+        condition: service_completed_successfully
+      valkey:
+        condition: service_healthy
+    env_file:
+      - ../../services/knowledge-graph/configs/docker.env
+    command: ["python", "-m", "knowledge_graph.infrastructure.messaging.consumers.insider_transactions_dataset_consumer_main"]
+    expose: ["9100"]
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request,sys; sys.exit(0 if urllib.request.urlopen('http://localhost:9100/healthz', timeout=4).status == 200 else 1)"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 30s
+
+  # PLAN-0068 Wave A-1 — Consumer 13D-9: earnings calendar events
+  knowledge-graph-earnings-calendar-dataset-consumer:
+    init: true
+    image: worldview-knowledge-graph:latest
+    profiles: [infra, all]
+    depends_on:
+      intelligence-migrations:
+        condition: service_completed_successfully
+      kafka-init:
+        condition: service_completed_successfully
+      schema-registry-init:
+        condition: service_completed_successfully
+      valkey:
+        condition: service_healthy
+    env_file:
+      - ../../services/knowledge-graph/configs/docker.env
+    command: ["python", "-m", "knowledge_graph.infrastructure.messaging.consumers.earnings_calendar_dataset_consumer_main"]
+    expose: ["9100"]
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request,sys; sys.exit(0 if urllib.request.urlopen('http://localhost:9100/healthz', timeout=4).status == 200 else 1)"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 30s
+
+  # PLAN-0056 Wave C2 — PredictionEnrichedConsumer: turns Polymarket synthetic
+  # documents (nlp.article.enriched.v1 where source_type='polymarket') into
+  # temporal_events(event_type='prediction') + one entity_event_exposures row
+  # per resolved entity. Own consumer group (kg-prediction-enriched-group) so it
+  # sees the enriched topic independently of knowledge-graph-enriched-consumer.
+  knowledge-graph-prediction-enriched-consumer:
+    init: true
+    image: worldview-knowledge-graph:latest
+    profiles: [infra, all]
+    depends_on:
+      intelligence-migrations:
+        condition: service_completed_successfully
+      kafka-init:
+        condition: service_completed_successfully
+      schema-registry-init:
+        condition: service_completed_successfully
+      valkey:
+        condition: service_healthy
+    env_file:
+      - ../../services/knowledge-graph/configs/docker.env
+    command: ["python", "-m", "knowledge_graph.infrastructure.messaging.consumers.prediction_enriched_consumer_main"]
+    expose: ["9100"]
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request,sys; sys.exit(0 if urllib.request.urlopen('http://localhost:9100/healthz', timeout=4).status == 200 else 1)"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 30s
+
+  # PLAN-0056 Wave D2 — PredictionMoveConsumer: joins market.prediction.move.v1
+  # (S3 Wave D1) to a market's entity exposures and emits one
+  # market.prediction.signal.v1 (trigger='material_move') per linked entity via the
+  # outbox. Own consumer group (kg-prediction-move-group).
+  knowledge-graph-prediction-move-consumer:
+    init: true
+    image: worldview-knowledge-graph:latest
+    profiles: [infra, all]
+    depends_on:
+      intelligence-migrations:
+        condition: service_completed_successfully
+      kafka-init:
+        condition: service_completed_successfully
+      schema-registry-init:
+        condition: service_completed_successfully
+      valkey:
+        condition: service_healthy
+    env_file:
+      - ../../services/knowledge-graph/configs/docker.env
+    command: ["python", "-m", "knowledge_graph.infrastructure.messaging.consumers.prediction_move_consumer_main"]
+    expose: ["9100"]
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request,sys; sys.exit(0 if urllib.request.urlopen('http://localhost:9100/healthz', timeout=4).status == 200 else 1)"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 30s
+
+  # PLAN-0074 Wave E1 — PathInsightWorker: multi-hop path discovery + scoring.
+  # Horizontally scalable: each replica generates a unique instance UUID at
+  # startup (or use KNOWLEDGE_GRAPH_PATH_INSIGHT_WORKER_INSTANCE_ID to pin it).
+  # Runs as a standalone long-lived process (R22) — no port binding required.
+  knowledge-graph-path-insight-worker:
+    init: true
+    image: worldview-knowledge-graph:latest
+    profiles: [infra, all]
+    depends_on:
+      intelligence-migrations:
+        condition: service_completed_successfully
+      knowledge-graph:
+        condition: service_started
+    env_file:
+      - ../../services/knowledge-graph/configs/docker.env
+    command: ["python", "-m", "knowledge_graph.infrastructure.workers.path_insight_worker_main"]
+    expose: ["9100"]
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request,sys; sys.exit(0 if urllib.request.urlopen('http://localhost:9100/healthz', timeout=4).status == 200 else 1)"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 30s
+
+  # ── Alert (S10) — migrate + API + dispatcher + 2 consumers ──────────────────
+  alert-migrate:
+    init: true
+    image: worldview-alert:latest
+    profiles: [infra, all]
+    depends_on:
+      postgres:
+        condition: service_healthy
+    env_file:
+      - ../../services/alert/configs/docker.env
+    command: ["alembic", "upgrade", "head"]
+    restart: "on-failure:5"
+
+  alert:
+    init: true
+    build:
+      context: ../..
+      dockerfile: services/alert/Dockerfile
+    image: worldview-alert:latest
+    profiles: [infra, all]
+    depends_on:
+      alert-migrate:
+        condition: service_completed_successfully
+      kafka-init:
+        condition: service_completed_successfully
+      schema-registry-init:
+        condition: service_completed_successfully
+      valkey:
+        condition: service_healthy
+      api-gateway:
+        condition: service_healthy
+    ports:
+      - "8010:8010"
+    env_file:
+      - ../../services/alert/configs/docker.env
+    healthcheck:
+      # /readyz makes a 3s Kafka AdminClient metadata call plus DB/Valkey/S1
+      # checks; give the probe a 10s budget so a transiently slow check reports
+      # "degraded" (503) rather than the Docker probe itself timing out (BP-350).
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:8010/readyz', timeout=9)"]
+      interval: 30s
+      timeout: 10s
+      start_period: 30s
+      retries: 3
+    restart: unless-stopped
+
+  alert-dispatcher:
+    init: true
+    image: worldview-alert:latest
+    profiles: [infra, all]
+    depends_on:
+      alert-migrate:
+        condition: service_completed_successfully
+      kafka-init:
+        condition: service_completed_successfully
+      schema-registry-init:
+        condition: service_completed_successfully
+    env_file:
+      - ../../services/alert/configs/docker.env
+    command: ["python", "-m", "alert.infrastructure.messaging.outbox.dispatcher_main"]
+    expose: ["9100"]
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request,sys; sys.exit(0 if urllib.request.urlopen('http://localhost:9100/healthz', timeout=4).status == 200 else 1)"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 30s
+
+  alert-intelligence-consumer:
+    init: true
+    image: worldview-alert:latest
+    profiles: [infra, all]
+    depends_on:
+      alert-migrate:
+        condition: service_completed_successfully
+      kafka-init:
+        condition: service_completed_successfully
+      schema-registry-init:
+        condition: service_completed_successfully
+      valkey:
+        condition: service_healthy
+    env_file:
+      - ../../services/alert/configs/docker.env
+    command: ["python", "-m", "alert.infrastructure.messaging.consumers.intelligence_consumer_main"]
+    expose: ["9100"]
+    restart: unless-stopped
+    # Fix A, gap D (issue 4 / audit 2026-06-16): a real progress/liveness probe
+    # instead of `os.kill(1, 0)` (which only proved PID 1 existed and let a
+    # wedged poll loop report `healthy` for 43h). The consumer touches a
+    # heartbeat file on every processed message; this check fails if that file
+    # is missing or older than 300s, so a stalled consumer reports `unhealthy`.
+    # `start_period` (90s) covers cold start + first-message latency.
+    healthcheck:
+      test:
+        - "CMD"
+        - "python"
+        - "-c"
+        - "import os,time,sys; p=os.environ.get('ALERT_CONSUMER_HEARTBEAT_PATH','/tmp/alert_intelligence_consumer.heartbeat'); sys.exit(0 if os.path.exists(p) and (time.time()-os.path.getmtime(p))<300 else 1)"
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 90s
+
+  alert-watchlist-consumer:
+    init: true
+    image: worldview-alert:latest
+    profiles: [infra, all]
+    depends_on:
+      kafka-init:
+        condition: service_completed_successfully
+      valkey:
+        condition: service_healthy
+    env_file:
+      - ../../services/alert/configs/docker.env
+    command: ["python", "-m", "alert.infrastructure.messaging.consumers.watchlist_consumer_main"]
+    expose: ["9100"]
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request,sys; sys.exit(0 if urllib.request.urlopen('http://localhost:9100/healthz', timeout=4).status == 200 else 1)"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 30s
+
+  alert-email-scheduler:
+    init: true
+    image: worldview-alert:latest
+    profiles: [infra, all]
+    depends_on:
+      alert-migrate:
+        condition: service_completed_successfully
+      valkey:
+        condition: service_healthy
+    env_file:
+      - ../../services/alert/configs/docker.env
+    command: ["python", "-m", "alert.infrastructure.email.scheduler_main"]
+    expose: ["9100"]
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request,sys; sys.exit(0 if urllib.request.urlopen('http://localhost:9100/healthz', timeout=4).status == 200 else 1)"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 30s
+
+  # PLAN-0113: standing-rule poller (5th S10 process). Same image as S10, runs
+  # the APScheduler evaluation loop. Exposes Prometheus metrics on 9101
+  # (s10_rule_poller_*). Disable instantly with ALERT_RULE_POLLER_ENABLED=false.
+  alert-rule-poller:
+    init: true
+    image: worldview-alert:latest
+    profiles: [infra, all]
+    depends_on:
+      alert-migrate:
+        condition: service_completed_successfully
+      valkey:
+        condition: service_healthy
+    env_file:
+      - ../../services/alert/configs/docker.env
+    environment:
+      METRICS_PORT: "9101"
+    command: ["python", "-m", "alert.infrastructure.rules.poller_main"]
+    expose: ["9101"]
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "python", "-c", "import os; os.kill(1, 0)"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 30s
+
+  # ── S8 RAG/Chat Service ───────────────────────────────────────────────────────
+
+  rag-chat-migrate:
+    init: true
+    image: worldview-rag-chat:latest
+    profiles: [infra, all]
+    depends_on:
+      postgres:
+        condition: service_healthy
+    env_file:
+      - ../../services/rag-chat/configs/docker.env
+    command: ["alembic", "upgrade", "head"]
+    restart: "on-failure:5"
+
+  rag-chat:
+    init: true
+    build:
+      context: ../..
+      dockerfile: services/rag-chat/Dockerfile
+    image: worldview-rag-chat:latest
+    profiles: [infra, all]
+    depends_on:
+      rag-chat-migrate:
+        condition: service_completed_successfully
+      valkey:
+        condition: service_healthy
+      ollama:
+        condition: service_started
+      # BP-164: InternalJWTMiddleware fetches JWKS from api-gateway at startup.
+      # Without this dependency rag-chat starts before api-gateway is healthy,
+      # the 3 retries all fail, and the service returns 503 on all authenticated
+      # requests for the next hour.  service_healthy breaks the race condition.
+      api-gateway:
+        condition: service_healthy
+    ports:
+      - "8008:8008"
+    env_file:
+      - ../../services/rag-chat/configs/docker.env
+    command: ["python", "-m", "rag_chat"]
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:8008/healthz')"]
+      interval: 30s
+      timeout: 5s
+      start_period: 30s
+      retries: 3
+    restart: unless-stopped
+
+  # PLAN-0094: pre-generates morning briefs on a 1h interval for all active
+  # users. Exposes Prometheus metrics on port 9100 (rag_brief_pregeneration_*).
+  # NOTE: was accidentally dropped in the PLAN-0089 merge; restored here.
+  rag-chat-brief-scheduler:
+    init: true
+    image: worldview-rag-chat:latest
+    profiles: [infra, all]
+    depends_on:
+      rag-chat-migrate:
+        condition: service_completed_successfully
+      valkey:
+        condition: service_healthy
+      api-gateway:
+        condition: service_healthy
+    env_file:
+      - ../../services/rag-chat/configs/docker.env
+    ports:
+      - "9100:9100"
+    command: ["python", "-m", "rag_chat.infrastructure.scheduling.brief_scheduler_main"]
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request,sys; sys.exit(0 if urllib.request.urlopen('http://localhost:9100/healthz', timeout=4).status == 200 else 1)"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 30s
+
+  # ── API Gateway (S9) — stateless reverse proxy + auth ─────────────────────────
+  api-gateway:
+    init: true
+    build:
+      context: ../..
+      dockerfile: services/api-gateway/Dockerfile
+    image: worldview-api-gateway:latest
+    profiles: [infra, all]
+    depends_on:
+      # Infrastructure must be healthy — api-gateway needs these directly
+      valkey:
+        condition: service_healthy
+      # F-003B: All 9 backend services depend on api-gateway:service_healthy for
+      # JWKS fetch at startup (InternalJWTMiddleware).  Adding them here with
+      # service_started would create a circular dependency.  api-gateway is
+      # stateless and returns 502/503 for any backend that isn't up yet.
+    ports:
+      - "8000:8000"
+    env_file:
+      - ../../services/api-gateway/configs/docker.env
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:8000/readyz')"]
+      interval: 30s
+      timeout: 5s
+      start_period: 20s
+      retries: 3
+    restart: unless-stopped
+
+  # ── Bundle pre-warmer (PLAN-0099 R3) ───────────────────────────────────────
+  # Periodically re-fetches /v1/entities/{id}/intelligence-bundle for a hot
+  # set of entity IDs (S&P 500 starter list) so the downstream S7 intel/paths
+  # caches stay populated. Default-OFF unless API_GATEWAY_PREWARM_ENABLED=true.
+  api-gateway-bundle-prewarmer:
+    init: true
+    image: worldview-api-gateway:latest
+    profiles: [infra, all]
+    depends_on:
+      api-gateway:
+        condition: service_healthy
+    env_file:
+      - ../../services/api-gateway/configs/docker.env
+    environment:
+      # Opt-in toggle — override of docker.env so the worker actually runs.
+      API_GATEWAY_PREWARM_ENABLED: "true"
+      # Worker calls the sibling api-gateway via the docker service network.
+      API_GATEWAY_PREWARM_API_BASE_URL: "http://api-gateway:8000"
+      # Starter S&P 500 list — JSON array. Real entity IDs wired by deploy config.
+      # Seed value below is the Akamai entity from local dev seed data — replace
+      # for prod. Pydantic-settings rejects "" for list[str]; "[]" parses as empty.
+      API_GATEWAY_PREWARM_ENTITY_IDS: '["c72b76e9-62c9-421e-950e-6c210a5f662a"]'
+      API_GATEWAY_PREWARM_INTERVAL_SECONDS: "240"
+      API_GATEWAY_PREWARM_CONCURRENCY: "3"
+    command: ["python", "-m", "api_gateway.workers.bundle_prewarmer_main"]
+    expose: ["9100"]
+    restart: on-failure
+    healthcheck:
+      # Process-alive check (no HTTP server beyond /metrics on 9100).
+      test: ["CMD", "python", "-c", "import os; os.kill(1, 0)"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 30s
+
+  # ── Worldview Web (Next.js 15 frontend) ────────────────────────────────────
+  # Canonical production frontend. Talks exclusively to S9 API Gateway via
+  # /api/* rewrites. See docs/apps/worldview-web.md for architecture.
+  worldview-web:
+    init: true
+    build:
+      context: ../..
+      dockerfile: apps/worldview-web/Dockerfile
+    profiles: [infra, all]
+    depends_on:
+      api-gateway:
+        condition: service_healthy
+    ports:
+      - "3001:3001"
+    environment:
+      API_GATEWAY_URL: http://api-gateway:8000
+      NEXT_PUBLIC_ZITADEL_URL: ${ZITADEL_URL:-http://localhost:8088}
+      NEXT_PUBLIC_ZITADEL_CLIENT_ID: ${ZITADEL_CLIENT_ID:-worldview-web}
+    # WHY /api/version (not the bare root "/"): the root path is the heavy SSR
+    # dashboard/landing route — it data-fetches on the server and can take
+    # >5s to render under load, so the old `wget http://127.0.0.1:3001` probe
+    # timed out and falsely marked the container "unhealthy" whenever the host
+    # was busy. /api/version is a pure route handler that returns a tiny JSON
+    # `{ buildId }` with no SSR, no backend calls, and no auth — it responds in
+    # milliseconds whenever the Node process has CPU, so it tracks true liveness.
+    # WHY start_period 60s: the Next.js standalone server can take ~50s to reach
+    # "Ready" on a loaded host; a 20s grace window flapped to unhealthy during
+    # normal startup. WHY timeout 10s + retries 5: absorb transient CPU
+    # starvation without a false negative.
+    healthcheck:
+      test: ["CMD", "wget", "--spider", "-q", "http://127.0.0.1:3001/api/version"]
+      interval: 15s
+      timeout: 10s
+      start_period: 60s
+      retries: 5
+    restart: unless-stopped
+
+  # ── Pushgateway — receives metrics pushed by synthetic monitor ─────────────────
+  # WHY pushgateway: Prometheus scrapes metrics by polling a /metrics endpoint.
+  # The synthetic monitor is a short-lived async loop that cannot expose its own
+  # HTTP server while running probes. Pushgateway acts as an intermediary: the
+  # monitor pushes after each probe cycle, and Prometheus scrapes the gateway.
+  pushgateway:
+    init: true
+    image: prom/pushgateway:v1.8.0
+    profiles: [monitoring, infra, all]
+    ports:
+      - "127.0.0.1:9091:9091"
+
+  # ── Synthetic monitor — simulates user journeys and pushes results ──────────
+  # Runs three probes every 60s (configurable via PROBE_INTERVAL_S):
+  #   1. probe_api_gateway_health  — GET /health must return 200
+  #   2. probe_market_data_quote   — GET /api/v1/market-data/AAPL/quote must not 5xx
+  #   3. probe_portfolio_holdings  — GET /api/v1/portfolio/holdings must not 5xx
+  #      (skipped if SYNTHETIC_JWT is empty — auth-required endpoint)
+  # Results land in Prometheus via Pushgateway; SyntheticProbeDown alert fires
+  # when any probe_success == 0 for >5 minutes.
+  synthetic-monitor:
+    init: true
+    build:
+      context: ../synthetic
+      dockerfile: Dockerfile
+    profiles: [monitoring, infra, all]
+    environment:
+      PUSHGATEWAY_URL: "http://pushgateway:9091"
+      API_BASE_URL: "http://api-gateway:8000"
+      SYNTHETIC_JWT: "${SYNTHETIC_MONITOR_JWT:-}"
+      # Single-source DeepInfra key for the freshness probe (probe_deepinfra_key).
+      # Interpolated from the compose environment / infra/compose/.env — set it to
+      # the same value as the *_DEEPINFRA_API_KEY vars in the service docker.env
+      # files. Empty = probe skips (no false alarm). See rotation runbook:
+      # infra/gitops/docs/deepinfra-key-rotation.md
+      DEEPINFRA_API_KEY: "${DEEPINFRA_API_KEY:-}"
+    depends_on:
+      - pushgateway
+    restart: unless-stopped
+
+volumes:
+  minio_data:
+  postgres_data:
+  # Dedicated OLAP instance volume (workload split 2026-06-08).
+  postgres_intelligence_data:
+  kafka_data:
+  valkey_data:
+  prometheus_data:
+  grafana_data:
+  tempo_data:
+  loki_data:
+  alloy_data:
+  alertmanager_data:
+  ollama_data:
+  gliner_model_cache:

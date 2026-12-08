@@ -1,0 +1,230 @@
+# Consumer dedup mixin allowlist
+# ─────────────────────────────────────────────────────────────────────────────
+# Schema: each entry must have:
+#   class_name:    str   — exact Python class name
+#   module_path:   str   — dotted module path from repo root
+#   justification: str   — why ValkeyDedupMixin is not used
+#   granted_at:    str   — ISO-8601 date the exemption was approved
+#
+# Consumers fall into three exemption categories:
+#
+#   BP-035 (atomic upsert)   — event_id dedup is handled atomically inside
+#                              process_message via create_if_not_exists / ON CONFLICT;
+#                              ValkeyDedupMixin would be redundant overhead.
+#
+#   Hand-rolled Valkey       — pre-dates ValkeyDedupMixin; implements the same
+#                              pattern inline (_dedup_prefix + exists/setex).
+#                              Migration to the mixin was outside PLAN-0084 B-2/B-3 scope;
+#                              tracked as a follow-up cleanup wave.
+#
+#   Natural idempotency      — the underlying operation (SADD/SREM, DB upsert) is
+#                              inherently safe under re-delivery; a dedup store
+#                              would add latency without correctness benefit.
+#
+# Entries here must have a covering JIRA / PLAN reference if known.
+
+allowlist:
+
+  # ── content-store ─────────────────────────────────────────────────────────
+  - class_name: ArticleConsumer
+    module_path: services.content-store.src.content_store.infrastructure.messaging.consumers.article_consumer
+    justification: >
+      Uses PostgreSQL-backed dedup via ProcessedEventsRepository.is_duplicate() and
+      mark_processed() — a separate dedup table within the same transaction as the
+      write. This provides exactly-once guarantees stronger than Valkey TTL-based
+      dedup; adding ValkeyDedupMixin here would be redundant. Exempt under the
+      "DB dedup" category (not hand-rolled Valkey; different mechanism entirely).
+    granted_at: "2026-05-07"
+
+  - class_name: StoredArticleDedupConsumer
+    module_path: services.content-store.src.content_store.infrastructure.messaging.consumers.stored_article_dedup_consumer
+    justification: >
+      Uses PostgreSQL-backed dedup via ProcessedEventsRepository.is_duplicate() and
+      mark_processed() — same pattern as ArticleConsumer. The dedup check and write
+      occur within the same DB transaction as the duplicate_clusters write, providing
+      exactly-once guarantees. ValkeyDedupMixin's TTL-based dedup would be weaker and
+      redundant here. Exempt under the "DB dedup" category.
+    granted_at: "2026-05-11"
+
+  # ── market-data ───────────────────────────────────────────────────────────
+  - class_name: QuotesConsumer
+    module_path: services.market-data.src.market_data.infrastructure.messaging.consumers.quotes_consumer
+    justification: >
+      BP-035 pattern: event_id dedup is handled atomically inside process_message
+      via create_if_not_exists (INSERT … ON CONFLICT DO NOTHING … RETURNING) in the
+      ingestion_events repository, within the same DB transaction as the quote write.
+      ValkeyDedupMixin was previously in the MRO but both is_duplicate() and
+      mark_processed() were shadowed by no-ops — the mixin provided no actual dedup.
+      Removed in PLAN-0084 QA Wave 2-4 (D-011/DP-001). _dedup_prefix is kept as a
+      class attribute for architecture test coverage.
+    granted_at: "2026-05-07"
+
+  - class_name: PredictionMarketConsumer
+    module_path: services.market-data.src.market_data.infrastructure.messaging.consumers.prediction_market_consumer
+    justification: >
+      BP-035 pattern: event_id dedup is handled atomically inside process_message
+      via create_if_not_exists (INSERT … ON CONFLICT DO NOTHING … RETURNING).
+      is_duplicate() returns False unconditionally; the atomic insert is the gate.
+      Migration to ValkeyDedupMixin is outside PLAN-0084 B-2/B-3 scope.
+    granted_at: "2026-05-07"
+
+  # ── PLAN-0056 Wave A3: prediction deeper-stream consumers ────────────────
+  # All four extend BaseKafkaConsumer and rely on natural-key idempotency:
+  # ingestion_events.create_if_not_exists (INSERT … ON CONFLICT DO NOTHING …
+  # RETURNING) inside process_message, within the same DB transaction as the
+  # write. is_duplicate() returns False unconditionally; the atomic insert is
+  # the gate. Same exemption category as PredictionMarketConsumer above.
+  - class_name: PredictionHistoryConsumer
+    module_path: services.market-data.src.market_data.infrastructure.messaging.consumers.prediction_history_consumer
+    justification: >
+      BP-035 pattern: event_id / natural-key dedup is handled atomically inside
+      process_message via ingestion_events.create_if_not_exists (INSERT … ON
+      CONFLICT DO NOTHING … RETURNING) in the same DB transaction as the price
+      history write. is_duplicate() returns False unconditionally; the atomic
+      insert is the idempotency gate. Migration to ValkeyDedupMixin is outside
+      PLAN-0056 scope. Mirrors PredictionMarketConsumer.
+    granted_at: "2026-07-10"
+
+  - class_name: PredictionEventConsumer
+    module_path: services.market-data.src.market_data.infrastructure.messaging.consumers.prediction_event_consumer
+    justification: >
+      BP-035 pattern: natural-key dedup is handled atomically inside
+      process_message via ingestion_events.create_if_not_exists (INSERT … ON
+      CONFLICT DO NOTHING … RETURNING) in the same DB transaction as the
+      prediction-event write. is_duplicate() returns False unconditionally; the
+      atomic insert is the idempotency gate. Migration to ValkeyDedupMixin is
+      outside PLAN-0056 scope. Mirrors PredictionMarketConsumer.
+    granted_at: "2026-07-10"
+
+  - class_name: PredictionTradeConsumer
+    module_path: services.market-data.src.market_data.infrastructure.messaging.consumers.prediction_trade_consumer
+    justification: >
+      BP-035 pattern: natural-key dedup is handled atomically inside
+      process_message via ingestion_events.create_if_not_exists (INSERT … ON
+      CONFLICT DO NOTHING … RETURNING) in the same DB transaction as the trade
+      write. is_duplicate() returns False unconditionally; the atomic insert is
+      the idempotency gate. Migration to ValkeyDedupMixin is outside PLAN-0056
+      scope. Mirrors PredictionMarketConsumer.
+    granted_at: "2026-07-10"
+
+  - class_name: PredictionOIConsumer
+    module_path: services.market-data.src.market_data.infrastructure.messaging.consumers.prediction_oi_consumer
+    justification: >
+      BP-035 pattern: natural-key dedup is handled atomically inside
+      process_message via ingestion_events.create_if_not_exists (INSERT … ON
+      CONFLICT DO NOTHING … RETURNING) in the same DB transaction as the
+      open-interest write. is_duplicate() returns False unconditionally; the
+      atomic insert is the idempotency gate. Migration to ValkeyDedupMixin is
+      outside PLAN-0056 scope. Mirrors PredictionMarketConsumer.
+    granted_at: "2026-07-10"
+
+  # ── knowledge-graph ───────────────────────────────────────────────────────
+  - class_name: InstrumentDiscoveredConsumer
+    module_path: services.knowledge-graph.src.knowledge_graph.infrastructure.messaging.consumers.instrument_discovered_consumer
+    justification: >
+      Hand-rolled Valkey dedup with fail-open semantics (PLAN-0057 QA DS-003 fix):
+      implements _dedup_prefix + exists()/setex() with explicit Valkey error handling.
+      Pre-dates ValkeyDedupMixin; migration is outside PLAN-0084 B-2/B-3 scope.
+      Canonical/alias inserts are also protected by ON CONFLICT DO NOTHING (defence-in-depth).
+    granted_at: "2026-05-07"
+
+  - class_name: InsiderTransactionsDatasetConsumer
+    module_path: services.knowledge-graph.src.knowledge_graph.infrastructure.messaging.consumers.insider_transactions_dataset_consumer
+    justification: >
+      Hand-rolled Valkey dedup: implements _dedup_prefix + exists()/setex() pattern
+      identical to ValkeyDedupMixin. Pre-dates the mixin; migration to ValkeyDedupMixin
+      is outside PLAN-0084 B-2/B-3 scope. Scheduled for follow-up cleanup.
+    granted_at: "2026-05-07"
+
+  - class_name: StructuredEnrichmentConsumer
+    module_path: services.knowledge-graph.src.knowledge_graph.infrastructure.messaging.consumers.structured_enrichment_consumer
+    justification: >
+      Hand-rolled Valkey dedup: implements _dedup_prefix + exists()/setex() pattern
+      identical to ValkeyDedupMixin. Pre-dates the mixin; migration to ValkeyDedupMixin
+      is outside PLAN-0084 B-2/B-3 scope. Scheduled for follow-up cleanup.
+    granted_at: "2026-05-07"
+
+  - class_name: FundamentalsDescriptionConsumer
+    module_path: services.knowledge-graph.src.knowledge_graph.infrastructure.messaging.consumers.fundamentals_consumer
+    justification: >
+      Hand-rolled Valkey dedup: implements _dedup_prefix + exists()/setex() pattern
+      identical to ValkeyDedupMixin. Pre-dates the mixin; migration to ValkeyDedupMixin
+      is outside PLAN-0084 B-2/B-3 scope. Scheduled for follow-up cleanup.
+    granted_at: "2026-05-07"
+
+  - class_name: InstrumentEntityConsumer
+    module_path: services.knowledge-graph.src.knowledge_graph.infrastructure.messaging.consumers.instrument_consumer
+    justification: >
+      Hand-rolled Valkey dedup: implements _dedup_prefix + exists()/setex() pattern
+      identical to ValkeyDedupMixin. Pre-dates the mixin; migration to ValkeyDedupMixin
+      is outside PLAN-0084 B-2/B-3 scope. Scheduled for follow-up cleanup.
+    granted_at: "2026-05-07"
+
+  # ── alert ─────────────────────────────────────────────────────────────────
+  - class_name: IntelligenceConsumer
+    module_path: services.alert.src.alert.infrastructure.messaging.consumers.intelligence_consumer
+    justification: >
+      Hand-rolled Valkey dedup: implements _dedup_prefix + exists()/setex() pattern
+      identical to ValkeyDedupMixin. Pre-dates the mixin; migration to ValkeyDedupMixin
+      is outside PLAN-0084 B-2/B-3 scope. Scheduled for follow-up cleanup.
+    granted_at: "2026-05-07"
+
+  - class_name: WatchlistConsumer
+    module_path: services.alert.src.alert.infrastructure.messaging.consumers.watchlist_consumer
+    justification: >
+      Hand-rolled Valkey dedup: implements _dedup_prefix + exists()/setex() pattern
+      identical to ValkeyDedupMixin. Pre-dates the mixin; migration to ValkeyDedupMixin
+      is outside PLAN-0084 B-2/B-3 scope. Scheduled for follow-up cleanup.
+    granted_at: "2026-05-07"
+
+  # ── nlp-pipeline ──────────────────────────────────────────────────────────
+  - class_name: WatchlistEventConsumer
+    module_path: services.nlp-pipeline.src.nlp_pipeline.infrastructure.messaging.consumers.watchlist_consumer
+    justification: >
+      Natural idempotency: the underlying cache operations are Redis SADD (item_added)
+      and SREM (item_deleted), both of which are idempotent under re-delivery.
+      A Valkey dedup store would add per-message overhead without correctness benefit.
+      is_duplicate() returns False unconditionally with explicit comment documenting
+      the reasoning (PRD §6.7 Block 5 watchlist signal sourcing).
+    granted_at: "2026-05-07"
+
+  # ── portfolio ─────────────────────────────────────────────────────────────
+  - class_name: InstrumentEventConsumer
+    module_path: services.portfolio.src.portfolio.infrastructure.messaging.consumers.instrument_consumer
+    justification: >
+      BP-035 pattern: event_id dedup is handled atomically inside process_message
+      via PostgreSQL upsert (ON CONFLICT DO UPDATE / upsert semantics), within the
+      same transaction as the write. is_duplicate() returns False unconditionally;
+      mark_processed() is a no-op. The atomic upsert is the idempotency gate.
+      ValkeyDedupMixin would be redundant overhead for this consumer.
+    granted_at: "2026-05-07"
+
+  # ── PLAN-0104 merge of origin/main (2026-06-05) ──────────────────────────
+  - class_name: EntityRefreshConsumer
+    module_path: services.nlp-pipeline.src.nlp_pipeline.infrastructure.messaging.consumers.entity_refresh_consumer
+    justification: >
+      Architecture violation surfaced during the PLAN-0104 / origin-main merge.
+      The EntityRefreshConsumer was introduced on main after PLAN-0084 Wave B-2/B-3
+      added the ValkeyDedupMixin requirement. Mixing in dedup is the right
+      eventual fix (PRD-0098 W3), but in the short term this consumer relies on
+      the underlying `entity_refresh` upsert which is naturally idempotent under
+      re-delivery. Granted pending the formal mixin retrofit.
+    granted_at: "2026-06-05"
+
+  # ── PLAN-0114 W1 (2026-06-20) ─────────────────────────────────────────────
+  - class_name: ManualHoldingsRecomputeConsumer
+    module_path: services.portfolio.src.portfolio.infrastructure.messaging.consumers.manual_holdings_consumer
+    justification: >
+      BP-035 pattern (atomic DB dedup): event_id dedup is handled atomically inside
+      process_message via uow.idempotency.create_if_not_exists(event_uid) — an
+      INSERT … ON CONFLICT DO NOTHING … RETURNING that runs within the same DB
+      transaction as the holdings upsert. This provides stronger exactly-once
+      guarantees than Valkey TTL-based dedup: the idempotency record and the
+      holdings snapshot are committed atomically, so a crash between the two
+      operations is impossible. is_duplicate() returns False unconditionally
+      because the pre-UoW Valkey check would race with the atomic DB check
+      (double-check anti-pattern). UpsertHoldingsFromSnapshotUseCase additionally
+      performs an idempotent diff-and-upsert, providing a second layer of natural
+      idempotency under re-delivery. ValkeyDedupMixin would be redundant overhead.
+      PLAN-0114 W1 / T-W1-07.
+    granted_at: "2026-06-20"

@@ -1,0 +1,40 @@
+{
+  "type": "record",
+  "name": "NlpArticleEnriched",
+  "namespace": "com.worldview",
+  "doc": "Emitted by S6 NLP Pipeline after full article enrichment (sectioning, NER, routing, embeddings, entity resolution, extraction).",
+  "fields": [
+    {"name": "event_id",          "type": "string"},
+    {"name": "event_type",        "type": "string",                "default": "nlp.article.enriched"},
+    {"name": "schema_version",    "type": "int",                   "default": 1},
+    {"name": "occurred_at",       "type": "string"},
+    {"name": "doc_id",            "type": "string",                "doc": "Source document ID"},
+    {"name": "source_type",       "type": "string"},
+    {"name": "source_name",       "type": ["null", "string"],      "default": null, "doc": "Human-readable source label (RSS feed name, EODHD provider, etc.). Forward-compat null default per R5. Added 2026-05-09 (D-INIT-6) so KG enriched_consumer can stamp evidence rows with source provenance without an R7 cross-DB query."},
+    {"name": "published_at",      "type": ["null", "string"],      "default": null},
+    {"name": "is_backfill",       "type": "boolean",               "default": false},
+    {"name": "routing_tier",      "type": "string",                "doc": "suppress | light | medium | deep"},
+    {"name": "routing_score",     "type": "float",                 "doc": "Composite routing score [0,1]"},
+    {"name": "section_count",     "type": "int"},
+    {"name": "chunk_count",       "type": "int"},
+    {"name": "mention_count",     "type": "int",                   "doc": "Total GLiNER mentions"},
+    {"name": "resolved_entity_ids", "type": {"type": "array", "items": "string"}, "default": [], "doc": "Canonical entity IDs resolved in this doc"},
+    {"name": "relation_count",    "type": "int",                   "default": 0, "doc": "Relations extracted by LLM"},
+    {"name": "claim_count",       "type": "int",                   "default": 0, "doc": "Claims extracted by LLM"},
+    {"name": "event_count",       "type": "int",                   "default": 0, "doc": "Events extracted by LLM"},
+    {"name": "provisional_entity_count", "type": "int",            "default": 0, "doc": "New provisional entities queued"},
+    {"name": "extraction_model_id", "type": ["null", "string"],    "default": null, "doc": "Qwen/LLM model ID used for Block 10 deep extraction. Null if extraction was skipped (routing_tier=light or suppress)."},
+    {"name": "raw_relations_json", "type": ["null", "string"],     "default": null, "doc": "PLAN-0062 Wave B: JSON-encoded array of raw relation dicts (subject_entity_id, object_entity_id, raw_type, polarity, etc.). Carries the rich payload that feeds knowledge_graph.application.blocks.graph_write.materialize_graph. Stored as a JSON string to keep the Avro envelope flat without needing nested record schemas (KG enriched_consumer parses this back into RawRelation dataclasses)."},
+    {"name": "raw_events_json",   "type": ["null", "string"],      "default": null, "doc": "PLAN-0062 Wave B: JSON-encoded array of raw event dicts. See raw_relations_json for rationale."},
+    {"name": "raw_claims_json",   "type": ["null", "string"],      "default": null, "doc": "PLAN-0062 Wave B: JSON-encoded array of raw claim dicts. See raw_relations_json for rationale."},
+    {"name": "correlation_id",    "type": ["null", "string"],      "default": null},
+    {
+      "name": "tenant_id",
+      "type": ["null", "string"],
+      "default": null,
+      "doc": "Owning tenant UUID string. Propagated from content.article.stored.v1."
+    },
+    {"name": "external_id",       "type": ["null", "string"],      "default": null, "doc": "PLAN-0056 Wave C2b: stable upstream market/source identity threaded S4→S5→S6 verbatim (e.g. 'polymarket:<condition_id>'). Forward-compat null default per R5. PredictionEnrichedConsumer parses the condition_id out of this so temporal events resolve to a real market instead of an anonymous doc_id. QA (PLAN-0056, BP-720): APPENDED at the END of the record — fastavro schemaless/no-registry decode is positional, so mid-record insertion breaks old consumers on a rolling deploy; trailing additive fields are ignored safely by old readers."},
+    {"name": "source_title",      "type": ["null", "string"],      "default": null, "doc": "PLAN-0056 Wave C3: the upstream document title copied verbatim from content.article.stored.v1.title (for Polymarket synthetic docs this IS the market question). Forward-compat null default per R5. S7 PredictionEnrichedConsumer uses it as the temporal-event title AND as the input to MarketPolarityClassifier so each (market, entity) exposure gets a bullish/bearish/neutral polarity. QA (PLAN-0056, BP-720): APPENDED at the END alongside external_id for rolling-deploy positional-decode safety."}
+  ]
+}

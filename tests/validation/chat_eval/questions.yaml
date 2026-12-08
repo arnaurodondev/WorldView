@@ -1,0 +1,30 @@
+# DEPRECATED — DO NOT EDIT (PLAN-0110 W5 / F9 / OQ-1, 2026-06-12).
+#
+# This file used to be a SECOND, divergent question catalogue for the chat_eval
+# acceptance gate. The PRD-0091 audit (F9) and OQ-1 made the benchmark's
+# structured pack layout the SINGLE SOURCE OF TRUTH:
+#
+#     tests/validation/chat_quality_benchmark/questions/*.yaml
+#
+# Each chat_eval acceptance question (q1..q8 / a10) is now a canonical benchmark
+# entry that carries BOTH its judge ``rubric:`` AND a ``chat_eval_id:`` +
+# ``ground_truth_assertions:`` block. ``harness.load_questions()`` reads those
+# packs and projects the ``chat_eval_id``-tagged entries into the
+# {id, prompt, ground_truth_assertions} shape the grader expects.
+#
+# Mapping (legacy chat_eval id -> canonical benchmark id):
+#   q1  -> agg_q1_apple_competitors
+#   q2  -> ru_mstr_news
+#   q3  -> agg_q3_tim_cook
+#   q4  -> ru_nvda_amd_revenue_4q
+#   q5  -> agg_q5_tsla_macro
+#   q6  -> ru_ai_semi_screener
+#   q7  -> agg_q7_tsla_contradictions
+#   q8  -> ru_openai_msft_paths
+#   a10 -> agg_a10_apple_anthropic_premise
+#
+# No question or rubric assertion was dropped in the merge. To change an
+# acceptance question, edit its canonical benchmark entry — NOT this file.
+# An empty list is kept so any stray ``yaml.safe_load`` of this path returns []
+# rather than crashing.
+[]

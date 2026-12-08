@@ -1,0 +1,383 @@
+{
+  "uid": "eodhd-health-v1",
+  "title": "EODHD API Health",
+  "editable": true,
+  "refresh": "30s",
+  "time": {
+    "from": "now-6h",
+    "to": "now"
+  },
+  "schemaVersion": 39,
+  "tags": ["eodhd", "market-ingestion", "quota"],
+  "timezone": "browser",
+  "panels": [
+    {
+      "type": "row",
+      "title": "Quota Health",
+      "collapsed": false,
+      "gridPos": { "h": 1, "w": 24, "x": 0, "y": 0 }
+    },
+    {
+      "type": "gauge",
+      "title": "Monthly Quota Utilization",
+      "description": "s2_eodhd_monthly_credits_used / s2_eodhd_monthly_credits_limit — updated when GET /api/v1/eodhd/quota/status is polled",
+      "datasource": { "type": "prometheus", "uid": "prometheus" },
+      "gridPos": { "h": 8, "w": 6, "x": 0, "y": 1 },
+      "targets": [
+        {
+          "expr": "s2_eodhd_monthly_credits_used / clamp_min(s2_eodhd_monthly_credits_limit, 1) * 100",
+          "legendFormat": "Quota %",
+          "refId": "A"
+        }
+      ],
+      "options": {
+        "reduceOptions": { "calcs": ["lastNotNull"] },
+        "orientation": "auto",
+        "showThresholdLabels": false,
+        "showThresholdMarkers": true
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "percent",
+          "min": 0,
+          "max": 100,
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              { "color": "green", "value": null },
+              { "color": "yellow", "value": 70 },
+              { "color": "red", "value": 90 }
+            ]
+          }
+        },
+        "overrides": []
+      }
+    },
+    {
+      "type": "stat",
+      "title": "Credits Used This Month",
+      "description": "s2_eodhd_monthly_credits_used — gauge updated by the quota status endpoint",
+      "datasource": { "type": "prometheus", "uid": "prometheus" },
+      "gridPos": { "h": 4, "w": 6, "x": 6, "y": 1 },
+      "targets": [
+        {
+          "expr": "s2_eodhd_monthly_credits_used",
+          "legendFormat": "Used",
+          "refId": "A"
+        }
+      ],
+      "options": {
+        "graphMode": "none",
+        "reduceOptions": { "calcs": ["lastNotNull"] }
+      },
+      "fieldConfig": {
+        "defaults": { "unit": "short" },
+        "overrides": []
+      }
+    },
+    {
+      "type": "stat",
+      "title": "Monthly Credit Limit",
+      "description": "s2_eodhd_monthly_credits_limit — configured hard ceiling",
+      "datasource": { "type": "prometheus", "uid": "prometheus" },
+      "gridPos": { "h": 4, "w": 6, "x": 6, "y": 5 },
+      "targets": [
+        {
+          "expr": "s2_eodhd_monthly_credits_limit",
+          "legendFormat": "Limit",
+          "refId": "A"
+        }
+      ],
+      "options": {
+        "graphMode": "none",
+        "reduceOptions": { "calcs": ["lastNotNull"] }
+      },
+      "fieldConfig": {
+        "defaults": { "unit": "short" },
+        "overrides": []
+      }
+    },
+    {
+      "type": "gauge",
+      "title": "Daily Budget Headroom",
+      "description": "s2_eodhd_daily_budget_headroom = (allotted - spent) / allotted; negative = over daily budget",
+      "datasource": { "type": "prometheus", "uid": "prometheus" },
+      "gridPos": { "h": 8, "w": 6, "x": 12, "y": 1 },
+      "targets": [
+        {
+          "expr": "s2_eodhd_daily_budget_headroom * 100",
+          "legendFormat": "Headroom %",
+          "refId": "A"
+        }
+      ],
+      "options": {
+        "reduceOptions": { "calcs": ["lastNotNull"] },
+        "orientation": "auto",
+        "showThresholdLabels": false,
+        "showThresholdMarkers": true
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "percent",
+          "min": -50,
+          "max": 100,
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              { "color": "red", "value": null },
+              { "color": "yellow", "value": 0 },
+              { "color": "green", "value": 20 }
+            ]
+          }
+        },
+        "overrides": []
+      }
+    },
+    {
+      "type": "stat",
+      "title": "Response Cache Hit Rate",
+      "description": "PLAN-0107 A-4: provider-agnostic cache hit rate, summed across providers and dataset types. Empty until first request flows through MarketDataCache (Wave A-3).",
+      "datasource": { "type": "prometheus", "uid": "prometheus" },
+      "gridPos": { "h": 4, "w": 6, "x": 18, "y": 1 },
+      "targets": [
+        {
+          "expr": "sum(rate(s2_mi_provider_cache_hits_total[5m])) / (sum(rate(s2_mi_provider_cache_hits_total[5m])) + sum(rate(s2_mi_provider_cache_misses_total[5m])))",
+          "legendFormat": "Hit Rate",
+          "refId": "A"
+        }
+      ],
+      "options": {
+        "graphMode": "none",
+        "reduceOptions": { "calcs": ["lastNotNull"] }
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "percentunit",
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              { "color": "red", "value": null },
+              { "color": "yellow", "value": 0.5 },
+              { "color": "green", "value": 0.8 }
+            ]
+          }
+        },
+        "overrides": []
+      }
+    },
+    {
+      "type": "timeseries",
+      "title": "Cache Hit Rate by Dataset Type",
+      "description": "PLAN-0107 A-4: per-dataset-type hit rate. Useful for spotting cold paths (e.g. fundamentals not yet warmed) and validating provider-swap reuse: when routing flips EODHD→Polygon for a dataset_type, the series for that dataset should stay flat.",
+      "datasource": { "type": "prometheus", "uid": "prometheus" },
+      "gridPos": { "h": 8, "w": 12, "x": 12, "y": 5 },
+      "targets": [
+        {
+          "expr": "sum by (dataset_type) (rate(s2_mi_provider_cache_hits_total[5m])) / clamp_min(sum by (dataset_type) (rate(s2_mi_provider_cache_hits_total[5m]) + rate(s2_mi_provider_cache_misses_total[5m])), 0.001)",
+          "legendFormat": "{{dataset_type}}",
+          "refId": "A"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "percentunit",
+          "min": 0,
+          "max": 1
+        },
+        "overrides": []
+      }
+    },
+    {
+      "type": "row",
+      "title": "Circuit Breaker",
+      "collapsed": false,
+      "gridPos": { "h": 1, "w": 24, "x": 0, "y": 9 }
+    },
+    {
+      "type": "stat",
+      "title": "Circuit Breaker State",
+      "description": "max(s2_eodhd_circuit_breaker_state) — 0=CLOSED, 1=OPEN, 2=HALF_OPEN. NOTE: gauge is defined in application/metrics/eodhd.py but has no .set() callsite — the breaker state is never written to Prometheus (separate bug). Panel will read 0/no-data until wired.",
+      "datasource": { "type": "prometheus", "uid": "prometheus" },
+      "gridPos": { "h": 4, "w": 6, "x": 0, "y": 10 },
+      "targets": [
+        {
+          "expr": "max(s2_eodhd_circuit_breaker_state)",
+          "legendFormat": "State",
+          "refId": "A"
+        }
+      ],
+      "options": {
+        "graphMode": "none",
+        "reduceOptions": { "calcs": ["lastNotNull"] },
+        "colorMode": "background"
+      },
+      "fieldConfig": {
+        "defaults": {
+          "mappings": [
+            {
+              "type": "value",
+              "options": {
+                "0": { "text": "CLOSED", "color": "green" },
+                "1": { "text": "OPEN", "color": "red" },
+                "2": { "text": "HALF_OPEN", "color": "yellow" }
+              }
+            }
+          ],
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [{ "color": "green", "value": null }]
+          }
+        },
+        "overrides": []
+      }
+    },
+    {
+      "type": "stat",
+      "title": "Quota-Blocked Tasks",
+      "description": "s2_eodhd_quota_blocked_total — tasks rejected because monthly quota was exhausted, by dataset_type",
+      "datasource": { "type": "prometheus", "uid": "prometheus" },
+      "gridPos": { "h": 4, "w": 6, "x": 6, "y": 10 },
+      "targets": [
+        {
+          "expr": "sum(s2_eodhd_quota_blocked_total)",
+          "legendFormat": "Blocked (total)",
+          "refId": "A"
+        }
+      ],
+      "options": {
+        "graphMode": "none",
+        "reduceOptions": { "calcs": ["lastNotNull"] }
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short",
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              { "color": "green", "value": null },
+              { "color": "yellow", "value": 1 },
+              { "color": "red", "value": 10 }
+            ]
+          }
+        },
+        "overrides": []
+      }
+    },
+    {
+      "type": "row",
+      "title": "Request Rates & Latency",
+      "collapsed": false,
+      "gridPos": { "h": 1, "w": 24, "x": 0, "y": 14 }
+    },
+    {
+      "type": "timeseries",
+      "title": "API Requests Rate by Endpoint & Tier",
+      "description": "rate(s2_mi_provider_requests_total{provider=\"eodhd\"}[5m]) — generic provider mixin metric, labeled by endpoint, status_code, symbol_tier",
+      "datasource": { "type": "prometheus", "uid": "prometheus" },
+      "gridPos": { "h": 8, "w": 12, "x": 0, "y": 15 },
+      "targets": [
+        {
+          "expr": "rate(s2_mi_provider_requests_total{provider=\"eodhd\"}[5m])",
+          "legendFormat": "{{endpoint}} [{{symbol_tier}}] {{status_code}}",
+          "refId": "A"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": { "unit": "reqps" },
+        "overrides": []
+      }
+    },
+    {
+      "type": "timeseries",
+      "title": "HTTP 429 (Rate-Limited) Rate",
+      "description": "rate(s2_mi_provider_rate_limited_total{provider=\"eodhd\"}[5m]) — generic provider mixin metric, labeled by endpoint",
+      "datasource": { "type": "prometheus", "uid": "prometheus" },
+      "gridPos": { "h": 8, "w": 12, "x": 12, "y": 15 },
+      "targets": [
+        {
+          "expr": "rate(s2_mi_provider_rate_limited_total{provider=\"eodhd\"}[5m])",
+          "legendFormat": "429 {{endpoint}}",
+          "refId": "A"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "reqps",
+          "color": { "mode": "fixed", "fixedColor": "red" },
+          "custom": { "fillOpacity": 20 }
+        },
+        "overrides": []
+      }
+    },
+    {
+      "type": "timeseries",
+      "title": "Request Latency P50 / P95 by Endpoint",
+      "description": "histogram_quantile on s2_mi_provider_request_duration_seconds_bucket{provider=\"eodhd\"} — generic provider mixin metric, labeled by endpoint",
+      "datasource": { "type": "prometheus", "uid": "prometheus" },
+      "gridPos": { "h": 8, "w": 24, "x": 0, "y": 23 },
+      "targets": [
+        {
+          "expr": "histogram_quantile(0.5, sum by (le) (rate(s2_mi_provider_request_duration_seconds_bucket{provider=\"eodhd\"}[5m])))",
+          "legendFormat": "P50 {{endpoint}}",
+          "refId": "A"
+        },
+        {
+          "expr": "histogram_quantile(0.95, sum by (le) (rate(s2_mi_provider_request_duration_seconds_bucket{provider=\"eodhd\"}[5m])))",
+          "legendFormat": "P95 {{endpoint}}",
+          "refId": "B"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": { "unit": "s" },
+        "overrides": []
+      }
+    },
+    {
+      "type": "row",
+      "title": "Worker-side observability",
+      "collapsed": false,
+      "gridPos": { "h": 1, "w": 24, "x": 0, "y": 31 },
+      "panels": []
+    },
+    {
+      "type": "timeseries",
+      "title": "EODHD Provider Call Rate (API + worker containers)",
+      "description": "rate(s2_mi_provider_requests_total{provider=\"eodhd\"}[5m]) — no job filter so both market-data API and market-ingestion-worker scrape jobs resolve",
+      "datasource": { "type": "prometheus", "uid": "prometheus" },
+      "gridPos": { "h": 8, "w": 12, "x": 0, "y": 32 },
+      "targets": [
+        {
+          "datasource": { "type": "prometheus", "uid": "prometheus" },
+          "expr": "sum by (job, endpoint, status) (rate(s2_mi_provider_requests_total{provider=\"eodhd\"}[5m]))",
+          "legendFormat": "{{job}} {{endpoint}} {{status}}",
+          "refId": "A"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": { "unit": "ops", "color": { "mode": "palette-classic" }, "custom": { "fillOpacity": 10 } },
+        "overrides": []
+      },
+      "options": { "legend": { "calcs": [], "displayMode": "list", "placement": "bottom" }, "tooltip": { "mode": "multi", "sort": "desc" } }
+    },
+    {
+      "type": "timeseries",
+      "title": "EODHD Provider Errors (by job)",
+      "description": "Separates API-side vs worker-side error attribution via the job label",
+      "datasource": { "type": "prometheus", "uid": "prometheus" },
+      "gridPos": { "h": 8, "w": 12, "x": 12, "y": 32 },
+      "targets": [
+        {
+          "datasource": { "type": "prometheus", "uid": "prometheus" },
+          "expr": "sum by (job) (rate(s2_mi_provider_errors_total{provider=\"eodhd\"}[5m]))",
+          "legendFormat": "{{job}}",
+          "refId": "A"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": { "unit": "ops", "color": { "mode": "palette-classic" }, "custom": { "fillOpacity": 10 } },
+        "overrides": []
+      },
+      "options": { "legend": { "calcs": [], "displayMode": "list", "placement": "bottom" }, "tooltip": { "mode": "multi", "sort": "desc" } }
+    }
+  ]
+}

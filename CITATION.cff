@@ -1,0 +1,29 @@
+cff-version: 1.2.0
+message: "If you use this software, please cite the paper below."
+title: "Worldview"
+type: software
+authors:
+  - family-names: "Rodon Comas"
+    given-names: "Arnau"
+repository-code: "https://github.com/arnaurodondev/WorldView"
+license: "Apache-2.0"
+preferred-citation:
+  type: conference-paper
+  title: "Continuous Financial Knowledge Graph Construction with Citation-Grounded Agentic Question Answering"
+  authors:
+    - family-names: "Rodon Comas"
+      given-names: "Arnau"
+  collection-title: "Proceedings of the 11th Workshop on Financial Technology and Natural Language Processing (FinNLP)"
+  conference:
+    name: "FinNLP @ EMNLP 2026"
+    city: "Budapest"
+    country: "HU"
+  publisher:
+    name: "Association for Computational Linguistics"
+  year: 2026
+  month: 10
+  start: 383
+  end: 393
+  isbn: "979-8-89176-466-8"
+  doi: "10.18653/2026.finnlp-1.31"
+  url: "https://aclanthology.org/2026.finnlp-1.31/"
