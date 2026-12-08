@@ -37,7 +37,7 @@ pytestmark = [pytest.mark.e2e, pytest.mark.asyncio]
 # Set to "true" to skip tests that require a live EODHD key.
 _DEMO_KEY_ONLY = os.getenv("EODHD_DEMO_KEY_ONLY", "true").lower() in ("1", "true", "yes")
 
-_S2_INTERNAL_TOKEN = os.getenv("MARKET_INGESTION_INTERNAL_SERVICE_TOKEN", "e2e-internal-token")
+_S2_INTERNAL_TOKEN = os.getenv("MARKET_INGESTION_INTERNAL_SERVICE_TOKEN", "public-test-token-not-secret")
 _S2_INTERNAL_HEADERS = {"X-Internal-Token": _S2_INTERNAL_TOKEN}
 
 

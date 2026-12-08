@@ -53,7 +53,7 @@ _S5_PORT = int(os.getenv("CONTENT_STORE_PORT", "8005"))
 _S4_BASE_URL = f"http://{_S4_HOST}:{_S4_PORT}"
 _S5_BASE_URL = f"http://{_S5_HOST}:{_S5_PORT}"
 
-_INTERNAL_TOKEN = os.getenv("INTERNAL_SERVICE_TOKEN", "e2e-internal-token")
+_INTERNAL_TOKEN = os.getenv("INTERNAL_SERVICE_TOKEN", "public-test-token-not-secret")
 _S4_ADMIN_TOKEN = os.getenv("CONTENT_INGESTION_ADMIN_TOKEN", "e2e-admin-token")
 _S5_ADMIN_TOKEN = os.getenv("CONTENT_STORE_ADMIN_TOKEN", "e2e-admin-token")
 

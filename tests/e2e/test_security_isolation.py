@@ -25,7 +25,7 @@ import pytest
 if TYPE_CHECKING:
     from httpx import AsyncClient
 
-_S1_INTERNAL_TOKEN = os.getenv("PORTFOLIO_INTERNAL_SERVICE_TOKEN", "e2e-internal-token")
+_S1_INTERNAL_TOKEN = os.getenv("PORTFOLIO_INTERNAL_SERVICE_TOKEN", "public-test-token-not-secret")
 _S1_INTERNAL_HEADERS = {"X-Internal-Token": _S1_INTERNAL_TOKEN}
 
 pytestmark = [pytest.mark.e2e, pytest.mark.asyncio]
