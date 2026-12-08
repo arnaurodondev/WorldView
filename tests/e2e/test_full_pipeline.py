@@ -70,7 +70,7 @@ _S5_BASE = os.getenv("CONTENT_STORE_E2E_URL", "http://localhost:8005")
 _S6_BASE = os.getenv("NLP_PIPELINE_E2E_URL", "http://localhost:8006")
 _S7_BASE = os.getenv("KNOWLEDGE_GRAPH_E2E_URL", "http://localhost:8007")
 
-_INTERNAL_TOKEN = os.getenv("INTERNAL_SERVICE_TOKEN", "e2e-internal-token")
+_INTERNAL_TOKEN = os.getenv("INTERNAL_SERVICE_TOKEN", "public-test-token-not-secret")
 _S4_ADMIN = os.getenv("CONTENT_INGESTION_ADMIN_TOKEN", "e2e-admin-token")
 _S5_ADMIN = os.getenv("CONTENT_STORE_ADMIN_TOKEN", "e2e-admin-token")
 _S6_ADMIN = os.getenv("NLP_PIPELINE_ADMIN_TOKEN", "test-admin-token")

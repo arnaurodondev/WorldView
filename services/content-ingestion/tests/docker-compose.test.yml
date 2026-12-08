@@ -87,7 +87,7 @@ services:
 
   # ── MinIO (S3-compatible object storage) ───────────────────────────────────
   minio:
-    image: minio/minio:RELEASE.2024-01-16T16-07-38Z
+    image: ${WORLDVIEW_S3_IMAGE:-pgsty/silo:RELEASE.2026-11-12T00-00-00Z}
     profiles: [s4-test]
     command: server /data --console-address ":9001"
     ports:

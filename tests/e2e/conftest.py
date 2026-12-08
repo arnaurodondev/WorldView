@@ -45,9 +45,9 @@ if TYPE_CHECKING:
 # ── Internal service tokens (legacy — kept for backward compat with test files
 #    that have not yet been updated to use X-Internal-JWT) ─────────────────────
 
-_S1_INTERNAL_TOKEN = os.getenv("PORTFOLIO_INTERNAL_SERVICE_TOKEN", "e2e-internal-token")
-_S2_INTERNAL_TOKEN = os.getenv("MARKET_INGESTION_INTERNAL_SERVICE_TOKEN", "e2e-internal-token")
-_S4_INTERNAL_TOKEN = os.getenv("INTERNAL_SERVICE_TOKEN", "e2e-internal-token")
+_S1_INTERNAL_TOKEN = os.getenv("PORTFOLIO_INTERNAL_SERVICE_TOKEN", "public-test-token-not-secret")
+_S2_INTERNAL_TOKEN = os.getenv("MARKET_INGESTION_INTERNAL_SERVICE_TOKEN", "public-test-token-not-secret")
+_S4_INTERNAL_TOKEN = os.getenv("INTERNAL_SERVICE_TOKEN", "public-test-token-not-secret")
 
 
 # PRD-0025: InternalJWTMiddleware requires X-Internal-JWT on all authenticated paths.

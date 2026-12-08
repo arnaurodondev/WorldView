@@ -164,11 +164,8 @@ test-arch:
 # See: https://github.com/your-org/worldview-gitops/blob/main/scripts/setup-dev.sh
 
 ## Start the full development stack (all services + dev tools + MailHog)
-## Kills any local process holding port 3001 first so worldview-web always wins.
 dev:
-	@lsof -ti :3001 | xargs -r kill -9 2>/dev/null || true
-	-$(COMPOSE_DEV) up -d --build
-	@docker ps -aq --filter status=created | xargs -r docker start 2>/dev/null || true
+	$(COMPOSE_DEV) up -d --build
 	@echo ""
 	@echo "🚀 Worldview dev stack is running!"
 	@echo ""
@@ -247,10 +244,8 @@ dev-lean-status:
 
 ## Rebuild all images without cache and restart
 dev-rebuild:
-	@lsof -ti :3001 | xargs -r kill -9 2>/dev/null || true
 	$(COMPOSE_DEV) build --no-cache
 	$(COMPOSE_DEV) up -d --force-recreate
-	@docker ps -aq --filter status=created | xargs -r docker start 2>/dev/null || true
 
 ## Rebuild + recreate EVERY variant of ONE service family (app + migrate +
 ## consumers + workers). Each variant has its own build:/image in compose, so

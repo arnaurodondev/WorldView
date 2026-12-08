@@ -36,9 +36,20 @@ See the [architecture diagrams](docs/architecture/diagrams.md) and [service docu
 
 ## Getting started
 
-The development stack uses Docker Compose, Python 3.12 and pnpm. The setup and test stack are currently being updated: the previously referenced MinIO container images are no longer available from Docker Hub. The local quick start will be documented here once it has been validated from a fresh checkout.
+The development stack uses Docker Compose, Python 3.12 and pnpm. The test and development configurations use [Silo](https://github.com/pgsty/silo), an independently maintained, AGPL-licensed MinIO-compatible S3 server, in place of the unavailable MinIO images. The server and bundled client are pinned to the same release. `WORLDVIEW_S3_IMAGE` can override the default image for compatible alternatives.
 
-The hosted application is no longer running, and a full data pipeline requires external providers and credentials. Do not use production credentials in local examples.
+To check the object store and test bucket setup without starting the rest of the platform:
+
+```bash
+docker compose -p worldview-s3-check -f infra/compose/docker-compose.test.yml --profile market-data-test up -d minio minio-init-test
+docker wait worldview-s3-check-minio-init-test-1
+docker logs worldview-s3-check-minio-init-test-1
+docker compose -p worldview-s3-check -f infra/compose/docker-compose.test.yml --profile market-data-test down
+```
+
+The init container should exit with code `0`. This test uses ports 7480 and 7481 and temporary storage. For the larger Compose configuration, `./scripts/setup-public-env.sh` creates local `docker.env` files from the checked-in examples without overwriting existing configuration. The complete application startup is still being validated; see the [local development guide](docs/workflows/local-dev.md).
+
+The hosted application is no longer running, and a full data pipeline requires external providers and credentials. Do not use the example credentials in a production deployment. If you have an existing MinIO volume, back it up and verify compatibility before using a different object-store image.
 
 ## Evaluation
 
