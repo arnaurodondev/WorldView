@@ -31,7 +31,7 @@ Chain of evidence:
    with `confidence: 0.0`. Two such briefs exist today (05:28:32, 05:28:58 UTC); the diff
    endpoint reports `new_count: 0, removed_count: 0` (both empty).
 
-The scheduler IS correctly configured: `RAG_CHAT_SERVICE_ACCOUNT_TOKEN=dev-service-account-secret-plan-0094`
+The scheduler IS correctly configured: `RAG_CHAT_SERVICE_ACCOUNT_TOKEN=<redacted-service-token>`
 (`services/rag-chat/configs/docker.env:61`). The mismatch is **gateway-side only** — the
 matching `API_GATEWAY_SERVICE_ACCOUNT_TOKEN` is missing. (The scheduler's own docker.env
 comment at line 58 documents that the gateway must carry this value.)
@@ -64,7 +64,7 @@ cause: the MINT endpoint itself is unconfigured (503), not an allowlist gap.
 ### P0 — Set the gateway service-account token (config, not code)
 Add to `services/api-gateway/configs/docker.env`:
 ```
-API_GATEWAY_SERVICE_ACCOUNT_TOKEN=dev-service-account-secret-plan-0094
+API_GATEWAY_SERVICE_ACCOUNT_TOKEN=<redacted-service-token>
 ```
 Must EXACTLY equal `RAG_CHAT_SERVICE_ACCOUNT_TOKEN` in `services/rag-chat/configs/docker.env:61`.
 Then recreate api-gateway (+ brief-scheduler) so the mint succeeds. After the next

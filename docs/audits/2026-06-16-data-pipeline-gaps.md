@@ -252,8 +252,8 @@ Only Morning Briefing is actually broken; the other two return live data.
   brief upstream calls 401 → every source empty → `brief_context_availability_score = 0.0`
   (`brief_low_context_refusal`) → LLM emits the empty template. Underlying data IS present
   (22,581 entity_mentions, 17,748 docs/7d, live quotes). rag-chat has
-  `RAG_CHAT_SERVICE_ACCOUNT_TOKEN=dev-service-account-secret-plan-0094` but the gateway has no matching var.
-- **Cheapest fix:** set `SERVICE_ACCOUNT_TOKEN=dev-service-account-secret-plan-0094` on the api-gateway
+  `RAG_CHAT_SERVICE_ACCOUNT_TOKEN=<redacted-service-token>` but the gateway has no matching var.
+- **Cheapest fix:** set `SERVICE_ACCOUNT_TOKEN=<redacted-service-token>` on the api-gateway
   service in `infra/compose/docker-compose.yml` (matching rag-chat), recreate the gateway, let the hourly
   `MorningBriefPregenerationWorker` regenerate.
   Route: `services/api-gateway/src/api_gateway/routes/internal.py:132`;
