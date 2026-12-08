@@ -41,8 +41,8 @@ echo "=== worldview bootstrap ==="
 
 # 1. Check prerequisites
 echo "Checking prerequisites..."
-if [[ ! -x "$PYTHON" ]]; then
-    echo "ERROR: Python executable '$PYTHON' is not executable. See docs/workflows/local-dev.md"
+if ! command -v "$PYTHON" >/dev/null 2>&1; then
+    echo "ERROR: Python executable '$PYTHON' was not found. See docs/workflows/local-dev.md"
     exit 1
 fi
 for cmd in docker hatch; do
