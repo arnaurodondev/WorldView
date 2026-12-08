@@ -14,17 +14,21 @@
 
 ---
 
-## Quick Start (< 10 minutes)
+## Development setup
+
+The complete stack has not yet been validated from a fresh public checkout. The individual S3 test below is verified; treat the full-stack steps as experimental.
 
 ```bash
 # 1. Clone
-git clone <repo-url> worldview && cd worldview
+git clone https://github.com/arnaurodondev/WorldView.git worldview && cd worldview
 
-# 2. Bootstrap (installs venvs, hooks, checks Docker)
+# 2. Create and activate a Python environment, then install dependencies
+python3.12 -m venv .venv312
+source .venv312/bin/activate
 ./scripts/bootstrap.sh
 
-# 3. Fetch secrets (API keys, OIDC credentials from private worldview-config repo)
-make fetch-secrets
+# 3. Create local development config without overwriting existing files
+./scripts/setup-public-env.sh
 
 # 4. Start the full platform (infra + services + dev tools)
 make dev

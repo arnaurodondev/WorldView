@@ -66,7 +66,7 @@ services:
       retries: 10
 
   minio:
-    image: minio/minio:latest
+    image: ${WORLDVIEW_S3_IMAGE:-pgsty/silo:RELEASE.2026-11-12T00-00-00Z}
     profiles: [s5-test]
     command: server /data --console-address ":9001"
     environment:

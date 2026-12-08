@@ -88,7 +88,7 @@ fi
 # 6. Install frontend dependencies (if pnpm available)
 if command -v pnpm &> /dev/null; then
     echo "Installing frontend dependencies..."
-    cd "$ROOT_DIR/apps/frontend" && pnpm install
+    cd "$ROOT_DIR" && pnpm install --frozen-lockfile
     cd "$ROOT_DIR"
 else
     echo "  WARNING: pnpm not found. Run: corepack enable && corepack prepare pnpm@9 --activate"
@@ -98,7 +98,4 @@ echo ""
 echo "=== Bootstrap complete ==="
 echo ""
 echo "Next steps:"
-echo "  1. docker compose --profile infra up -d"
-echo "  2. docker compose --profile init up"
-echo "  3. cd services/portfolio && make run"
-echo "  4. cd apps/frontend && pnpm dev    # Frontend on :5173"
+echo "  See docs/workflows/local-dev.md for configuration and startup instructions."

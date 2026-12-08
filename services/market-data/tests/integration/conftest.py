@@ -13,6 +13,7 @@ Requirements:
 
 from __future__ import annotations
 
+import os
 from pathlib import Path
 from typing import TYPE_CHECKING
 
@@ -64,7 +65,8 @@ def minio_container():
     """Start a MinIO container once per test session and create the test bucket."""
     from testcontainers.minio import MinioContainer
 
-    with MinioContainer(image="minio/minio:latest") as container:
+    image = os.environ.get("WORLDVIEW_S3_IMAGE", "pgsty/silo:RELEASE.2026-11-12T00-00-00Z")
+    with MinioContainer(image=image) as container:
         # Create test bucket
         client = container.get_client()
         bucket = "market-data-test"
